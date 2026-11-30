@@ -19,17 +19,19 @@ import {
   Layers,
   Plus,
   Send,
-  AlertCircle
+  AlertCircle,
+  FileText
 } from 'lucide-react';
-import { Submission, GradeLevel, GoogleSheetConfig, Assignment, Teacher } from '../types';
+import { Submission, GradeLevel, GoogleSheetConfig, Assignment, Teacher, StudentRosterItem } from '../types';
 import { GRADE_LEVELS, ROOMS } from '../constants';
-import { storageService, normalizeRoom, normalizeGradeLevel, stripThaiPrefix } from '../services/storageService';
+import { storageService, normalizeRoom, normalizeGradeLevel, stripThaiPrefix, normalizeTeacherName } from '../services/storageService';
 import { alertService } from '../services/alertService';
 
 interface Props {
   submissions: Submission[];
   assignments?: Assignment[];
   teachers?: Teacher[];
+  studentRoster?: StudentRosterItem[];
   sheetConfig: GoogleSheetConfig;
   onRefreshData: () => Promise<void>;
   onDataChange?: () => void;
@@ -63,6 +65,7 @@ export default function SubmissionStatusView({
   submissions,
   assignments = [],
   teachers = [],
+  studentRoster = [],
   sheetConfig,
   onRefreshData,
   onDataChange,
@@ -77,11 +80,13 @@ export default function SubmissionStatusView({
   const [selectedStatus, setSelectedStatus] = useState<string>('ALL');
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Sub-tab: 'submitted' (งานที่ส่งแล้ว), 'pending' (งานค้างส่ง), 'subjects' (สรุปรายวิชา)
-  const [activeSubTab, setActiveSubTab] = useState<'submitted' | 'pending' | 'subjects'>('submitted');
+  // Sub-tab: 'submitted' (งานที่ส่งแล้ว), 'pending' (งานค้างส่ง), 'subjects' (สรุปรายวิชา), 'report' (รายงานเฉพาะที่เลือก)
+  const [activeSubTab, setActiveSubTab] = useState<'submitted' | 'pending' | 'subjects' | 'report'>('submitted');
   const [selectedSubject, setSelectedSubject] = useState<string>('ALL');
   const [selectedAssignment, setSelectedAssignment] = useState<string>('ALL');
+  const [selectedTeacher, setSelectedTeacher] = useState<string>('ALL');
   const [showOnlyPendingInSubjects, setShowOnlyPendingInSubjects] = useState<boolean>(false);
+  const [includeMissingInReport, setIncludeMissingInReport] = useState<boolean>(true);
 
   // Modal states
   const [viewingDetail, setViewingDetail] = useState<Submission | null>(null);
@@ -95,6 +100,7 @@ export default function SubmissionStatusView({
 
   const hasSearched = searchTerm.trim().length > 0;
   const hasActiveFilter =
+    selectedTeacher !== 'ALL' ||
     selectedGrade !== 'ALL' ||
     selectedRoom !== 'ALL' ||
     selectedSubject !== 'ALL' ||
@@ -102,13 +108,50 @@ export default function SubmissionStatusView({
     selectedStatus !== 'ALL';
   const shouldShowResults = hasSearched || hasActiveFilter;
 
+  // รายชื่อครูผู้สอนทั้งหมดในระบบ (ผสานกับชื่อครูในรายการงาน/การส่งงานโดยไม่ซ้ำ)
+  const availableTeachers = useMemo(() => {
+    const map = new Map<string, string>();
+    teachers.forEach(t => {
+      const name = (t.fullName || '').trim();
+      if (!name) return;
+      const key = normalizeTeacherName(name) || name.toLowerCase();
+      if (!map.has(key)) map.set(key, name);
+    });
+    assignments.forEach(a => {
+      const name = (a.teacherName || '').trim();
+      if (!name) return;
+      const key = normalizeTeacherName(name) || name.toLowerCase();
+      if (!map.has(key)) map.set(key, name);
+    });
+    submissions.forEach(s => {
+      const name = (s.teacherName || '').trim();
+      if (!name) return;
+      const key = normalizeTeacherName(name) || name.toLowerCase();
+      if (!map.has(key)) map.set(key, name);
+    });
+    return Array.from(map.values());
+  }, [teachers, assignments, submissions]);
+
+  const matchesTeacherFilter = React.useCallback((filterTeacher: string, teacherName?: string) => {
+    if (!filterTeacher || filterTeacher === 'ALL') return true;
+    const normFilter = normalizeTeacherName(filterTeacher);
+    const normItem = normalizeTeacherName(teacherName || '');
+    if (!normFilter || !normItem) return (teacherName || '').trim() === filterTeacher.trim();
+    return normItem === normFilter || normItem.includes(normFilter) || normFilter.includes(normItem);
+  }, []);
+
   // Helper: ตรวจสอบว่างานตรงกับวิชาที่เลือกกรองหรือไม่
-  const matchesSubjectFilter = React.useCallback((filterVal: string, code?: string, name?: string) => {
+  const matchesSubjectFilter = React.useCallback((filterVal: string, code?: string, name?: string, fallbackName?: string) => {
     if (!filterVal || filterVal === 'ALL') return true;
     const normFilter = filterVal.trim().toLowerCase();
     const normCode = (code || '').trim().toLowerCase();
     const normName = (name || '').trim().toLowerCase();
-    return (Boolean(normCode) && normCode === normFilter) || (Boolean(normName) && normName === normFilter);
+    const normFallback = (fallbackName || '').trim().toLowerCase();
+    return (
+      (Boolean(normCode) && normCode === normFilter) ||
+      (Boolean(normName) && normName === normFilter) ||
+      (Boolean(normFallback) && Boolean(normName) && normName === normFallback)
+    );
   }, []);
 
   // Helper: ตรวจสอบว่างานตรงกับใบงานที่เลือกกรองหรือไม่
@@ -162,10 +205,11 @@ export default function SubmissionStatusView({
           item.studentNumber.trim().toLowerCase() === q
         );
 
+        const matchTeacher = matchesTeacherFilter(selectedTeacher, item.teacherName);
         const matchGrade = selectedGrade === 'ALL' || normalizeGradeLevel(item.gradeLevel) === normalizeGradeLevel(selectedGrade);
         const matchRoom = selectedRoom === 'ALL' || normalizeRoom(item.room) === normalizeRoom(selectedRoom);
 
-        return matchStudent && matchGrade && matchRoom;
+        return matchStudent && matchTeacher && matchGrade && matchRoom;
       })
       .sort((a, b) => {
         if (a.gradeLevel !== b.gradeLevel) return (a.gradeLevel || '').localeCompare(b.gradeLevel || '');
@@ -177,7 +221,7 @@ export default function SubmissionStatusView({
         if (numA !== numB) return numA - numB;
         return (a.studentName || '').localeCompare(b.studentName || '');
       });
-  }, [submissions, searchTerm, hasSearched, shouldShowResults, selectedGrade, selectedRoom]);
+  }, [submissions, searchTerm, hasSearched, shouldShowResults, selectedTeacher, selectedGrade, selectedRoom, matchesTeacherFilter]);
 
   // Filtered submissions for display (กรองเพิ่มตามวิชา ใบงาน และสถานะ)
   const filteredSubmissions = useMemo(() => {
@@ -205,7 +249,7 @@ export default function SubmissionStatusView({
     if (hasSearched) {
       const q = searchTerm.trim().toLowerCase();
       const qNoPrefix = stripThaiPrefix(searchTerm).toLowerCase();
-      const roster = storageService.getStudentRoster();
+      const roster = studentRoster.length > 0 ? studentRoster : storageService.getStudentRoster();
       const matchedRoster = roster.find(r => {
         const rName = r.studentName.toLowerCase();
         const rNoPrefix = stripThaiPrefix(r.studentName).toLowerCase();
@@ -233,7 +277,7 @@ export default function SubmissionStatusView({
       room: (selectedRoom !== 'ALL' ? selectedRoom : '1'),
       hasDetectedGrade: selectedGrade !== 'ALL',
     };
-  }, [studentAllSubmissions, hasSearched, searchTerm, selectedGrade, selectedRoom]);
+  }, [studentAllSubmissions, hasSearched, searchTerm, selectedGrade, selectedRoom, studentRoster]);
 
   // Relevant assignments according to student grade (or all if grade is not yet known)
   const targetGrade = selectedGrade !== 'ALL'
@@ -242,7 +286,17 @@ export default function SubmissionStatusView({
 
   const relevantAssignments = useMemo(() => {
     return assignments.filter(a => {
+      if (!matchesTeacherFilter(selectedTeacher, a.teacherName)) return false;
       if (targetGrade && targetGrade !== 'ALL') {
+        const hasSubmissionsInGrade = submissions.some(s =>
+          normalizeGradeLevel(s.gradeLevel) === normalizeGradeLevel(targetGrade) &&
+          (
+            (a.id && s.assignmentId && s.assignmentId === a.id) ||
+            (a.title && s.assignmentName && a.title.trim().toLowerCase() === s.assignmentName.trim().toLowerCase()) ||
+            (a.subjectCode && s.subjectCode && a.subjectCode.trim().toLowerCase() === s.subjectCode.trim().toLowerCase())
+          )
+        );
+        if (hasSubmissionsInGrade) return true;
         const gradeFromCode = getGradeFromSubjectCode(a.subjectCode);
         if (gradeFromCode && gradeFromCode !== targetGrade) {
           return false;
@@ -250,14 +304,64 @@ export default function SubmissionStatusView({
       }
       return true;
     });
-  }, [assignments, targetGrade]);
+  }, [assignments, submissions, targetGrade, selectedTeacher, matchesTeacherFilter]);
+
+  // รายชื่อวิชาทั้งหมดที่มีในระบบและในข้อมูลการส่งงาน (พร้อมนับจำนวนงานที่ค้างส่งในแต่ละวิชาเมื่อค้นหาแล้ว)
+  const availableSubjects = useMemo(() => {
+    const unique = new Map<string, { value: string; code: string; name: string; label: string; totalCount: number; pendingCount: number }>();
+
+    relevantAssignments.forEach(a => {
+      const value = (a.subjectCode || a.subjectName || '').trim();
+      if (!value) return;
+      const key = value.toLowerCase();
+      if (!unique.has(key)) {
+        unique.set(key, {
+          value,
+          code: a.subjectCode,
+          name: a.subjectName,
+          label: a.subjectCode && a.subjectName ? `${a.subjectCode} ${a.subjectName}` : value,
+          totalCount: 0,
+          pendingCount: 0,
+        });
+      }
+      unique.get(key)!.totalCount += 1;
+    });
+
+    submissions
+      .filter(s =>
+        (targetGrade === 'ALL' || normalizeGradeLevel(s.gradeLevel) === normalizeGradeLevel(targetGrade)) &&
+        matchesTeacherFilter(selectedTeacher, s.teacherName)
+      )
+      .forEach(s => {
+        const value = (s.subjectCode || s.subjectName || '').trim();
+        if (!value) return;
+        const key = value.toLowerCase();
+        if (!unique.has(key)) {
+          unique.set(key, {
+            value,
+            code: s.subjectCode || '',
+            name: s.subjectName || '',
+            label: s.subjectCode && s.subjectName ? `${s.subjectCode} ${s.subjectName}` : value,
+            totalCount: 0,
+            pendingCount: 0,
+          });
+        }
+      });
+
+    return Array.from(unique.values());
+  }, [relevantAssignments, submissions, targetGrade, selectedTeacher, matchesTeacherFilter]);
+
+  const selectedSubjectRawInfo = useMemo(() => {
+    if (selectedSubject === 'ALL') return null;
+    return availableSubjects.find(s => s.value.toLowerCase() === selectedSubject.trim().toLowerCase()) || null;
+  }, [selectedSubject, availableSubjects]);
 
   // รายชื่อใบงานที่มีให้เลือกในตัวกรอง (กรองตามระดับชั้นและวิชาที่เลือก และรวมชื่อใบงานที่มีใน Sheet หากยังไม่มีใน list)
   const availableAssignments = useMemo(() => {
-    const map = new Map<string, { value: string; title: string; subjectCode: string; subjectName: string; label: string }>();
+    const map = new Map<string, { value: string; title: string; subjectCode: string; subjectName: string; label: string; maxScore: number; teacherName: string; sampleUrl?: string }>();
 
     relevantAssignments
-      .filter(a => matchesSubjectFilter(selectedSubject, a.subjectCode, a.subjectName))
+      .filter(a => matchesSubjectFilter(selectedSubject, a.subjectCode, a.subjectName, selectedSubjectRawInfo?.name))
       .forEach(a => {
         const title = (a.title || '').trim();
         if (!title) return;
@@ -270,15 +374,19 @@ export default function SubmissionStatusView({
             subjectCode: a.subjectCode || '',
             subjectName: a.subjectName || '',
             label: a.subjectCode ? `${title} (${a.subjectCode})` : title,
+            maxScore: a.maxScore || 10,
+            teacherName: a.teacherName || '',
+            sampleUrl: a.sampleUrl,
           });
         }
       });
 
     submissions
       .filter(s => {
+        const matchTeach = matchesTeacherFilter(selectedTeacher, s.teacherName);
         const matchGrade = targetGrade === 'ALL' || normalizeGradeLevel(s.gradeLevel) === normalizeGradeLevel(targetGrade);
-        const matchSubj = matchesSubjectFilter(selectedSubject, s.subjectCode, s.subjectName);
-        return matchGrade && matchSubj && Boolean((s.assignmentName || '').trim());
+        const matchSubj = matchesSubjectFilter(selectedSubject, s.subjectCode, s.subjectName, selectedSubjectRawInfo?.name);
+        return matchTeach && matchGrade && matchSubj && Boolean((s.assignmentName || '').trim());
       })
       .forEach(s => {
         const title = (s.assignmentName || '').trim();
@@ -291,12 +399,15 @@ export default function SubmissionStatusView({
             subjectCode: s.subjectCode || '',
             subjectName: s.subjectName || '',
             label: s.subjectCode ? `${title} (${s.subjectCode})` : title,
+            maxScore: s.maxScore || 10,
+            teacherName: s.teacherName || '',
+            sampleUrl: s.sampleUrl,
           });
         }
       });
 
     return Array.from(map.values());
-  }, [relevantAssignments, submissions, targetGrade, selectedSubject, matchesSubjectFilter]);
+  }, [relevantAssignments, submissions, targetGrade, selectedTeacher, selectedSubject, selectedSubjectRawInfo, matchesTeacherFilter, matchesSubjectFilter]);
 
   useEffect(() => {
     if (selectedAssignment !== 'ALL' && !availableAssignments.some(a => a.value === selectedAssignment)) {
@@ -392,43 +503,20 @@ export default function SubmissionStatusView({
       .filter(g => selectedAssignment === 'ALL' || g.totalAssignments.length > 0 || g.submitted.length > 0);
   }, [subjectGroups, selectedSubject, selectedAssignment, matchesSubjectFilter, matchesAssignmentFilter]);
 
-  // รายชื่อวิชาทั้งหมดที่มีในระบบ (พร้อมนับจำนวนงานที่ค้างส่งในแต่ละวิชาเมื่อค้นหาแล้ว)
-  const availableSubjects = useMemo(() => {
-    const unique = new Map<string, { value: string; code: string; name: string; label: string; totalCount: number; pendingCount: number }>();
-
-    relevantAssignments.forEach(a => {
-      const value = (a.subjectCode || a.subjectName || '').trim();
-      if (!value) return;
-      const key = value.toLowerCase();
-      if (!unique.has(key)) {
-        unique.set(key, {
-          value,
-          code: a.subjectCode,
-          name: a.subjectName,
-          label: a.subjectCode && a.subjectName ? `${a.subjectCode} ${a.subjectName}` : value,
-          totalCount: 0,
-          pendingCount: 0,
-        });
-      }
-      unique.get(key)!.totalCount += 1;
+  // รายชื่อวิชาพร้อมจำนวนงานที่ค้างส่ง (ใช้ชื่อและรหัสวิชาจาก availableSubjects)
+  const availableSubjectsWithPending = useMemo(() => {
+    return availableSubjects.map(s => {
+      if (!hasSearched) return s;
+      const pendingCount = allPendingAssignments.filter(a =>
+        matchesSubjectFilter(s.value, a.subjectCode, a.subjectName, s.name)
+      ).length;
+      return { ...s, pendingCount };
     });
-
-    if (hasSearched) {
-      allPendingAssignments.forEach(a => {
-        const value = (a.subjectCode || a.subjectName || '').trim();
-        const key = value.toLowerCase();
-        if (unique.has(key)) {
-          unique.get(key)!.pendingCount += 1;
-        }
-      });
-    }
-
-    return Array.from(unique.values());
-  }, [relevantAssignments, allPendingAssignments, hasSearched]);
+  }, [availableSubjects, hasSearched, allPendingAssignments, matchesSubjectFilter]);
 
   const selectedSubjectInfo = useMemo(() => {
     if (selectedSubject === 'ALL') return null;
-    return availableSubjects.find(s => s.value.toLowerCase() === selectedSubject.trim().toLowerCase()) || {
+    return availableSubjectsWithPending.find(s => s.value.toLowerCase() === selectedSubject.trim().toLowerCase()) || {
       value: selectedSubject,
       code: selectedSubject,
       name: '',
@@ -436,7 +524,216 @@ export default function SubmissionStatusView({
       totalCount: 0,
       pendingCount: pendingAssignments.length,
     };
-  }, [selectedSubject, availableSubjects, pendingAssignments.length]);
+  }, [selectedSubject, availableSubjectsWithPending, pendingAssignments.length]);
+
+  // รายชื่อนักเรียนในห้องที่เลือกจาก Sheet1 (เมื่อเลือกทั้ง ชั้น และ ห้อง) เพื่อใช้เช็ครายงานครบทั้งห้อง (ส่งแล้ว + ยังไม่ส่ง)
+  const roomRosterStudents = useMemo(() => {
+    if (selectedGrade === 'ALL' || selectedRoom === 'ALL') return [];
+    const normGrade = normalizeGradeLevel(selectedGrade);
+    const normRoom = normalizeRoom(selectedRoom);
+    const map = new Map<string, { studentNumber: string; studentName: string; gradeLevel: GradeLevel; room: string }>();
+    const activeRoster = studentRoster.length > 0 ? studentRoster : storageService.getStudentRoster();
+
+    activeRoster.forEach(r => {
+      if (normalizeGradeLevel(r.gradeLevel) === normGrade && normalizeRoom(r.room) === normRoom) {
+        const key = `${r.studentNumber}_${stripThaiPrefix(r.studentName).toLowerCase()}`;
+        map.set(key, {
+          studentNumber: String(r.studentNumber || '').trim(),
+          studentName: r.studentName.trim(),
+          gradeLevel: (r.gradeLevel || selectedGrade) as GradeLevel,
+          room: normalizeRoom(r.room) || selectedRoom,
+        });
+      }
+    });
+
+    submissions.forEach(s => {
+      if (normalizeGradeLevel(s.gradeLevel) === normGrade && normalizeRoom(s.room) === normRoom) {
+        const key = `${String(s.studentNumber || '').trim()}_${stripThaiPrefix(s.studentName).toLowerCase()}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            studentNumber: String(s.studentNumber || '').trim(),
+            studentName: s.studentName.trim(),
+            gradeLevel: s.gradeLevel,
+            room: normalizeRoom(s.room) || selectedRoom,
+          });
+        }
+      }
+    });
+
+    return Array.from(map.values()).sort((a, b) => {
+      const numA = parseInt(a.studentNumber, 10) || 0;
+      const numB = parseInt(b.studentNumber, 10) || 0;
+      if (numA !== numB) return numA - numB;
+      return a.studentName.localeCompare(b.studentName);
+    });
+  }, [selectedGrade, selectedRoom, submissions, studentRoster]);
+
+  // รายการที่ส่งแล้ว (ตรงตาม ชั้น/ห้อง/วิชา/ใบงาน ก่อนกรองสถานะ) สำหรับจับคู่รายงานห้อง
+  const subjectAssignmentSubmissions = useMemo(() => {
+    return studentAllSubmissions.filter(item => {
+      const matchSubject = matchesSubjectFilter(selectedSubject, item.subjectCode, item.subjectName, selectedSubjectInfo?.name);
+      const matchAssignment = matchesAssignmentFilter(selectedAssignment, item.assignmentId, item.assignmentName);
+      return matchSubject && matchAssignment;
+    });
+  }, [studentAllSubmissions, selectedSubject, selectedAssignment, selectedSubjectInfo, matchesSubjectFilter, matchesAssignmentFilter]);
+
+  const isRoomChecklistReport = !hasSearched && selectedGrade !== 'ALL' && selectedRoom !== 'ALL' && roomRosterStudents.length > 0;
+
+  // ข้อมูลรายงานเฉพาะที่เลือก (รองรับทั้งส่งแล้ว + คนที่ยังไม่ส่งในห้องเมื่อเลือก ชั้น และ ห้อง)
+  const filteredReportRows = useMemo(() => {
+    type ReportRow =
+      | {
+          key: string;
+          type: 'submitted';
+          studentNumber: string;
+          studentName: string;
+          gradeLevel: GradeLevel;
+          room: string;
+          submission: Submission;
+        }
+      | {
+          key: string;
+          type: 'missing';
+          studentNumber: string;
+          studentName: string;
+          gradeLevel: GradeLevel;
+          room: string;
+          subjectCode: string;
+          subjectName: string;
+          assignmentTitle: string;
+          maxScore: number;
+          teacherName: string;
+        };
+
+    const rows: ReportRow[] = [];
+
+    if (isRoomChecklistReport) {
+      const fallbackSubjectCode = selectedAssignmentInfo?.subjectCode || selectedSubjectInfo?.code || '';
+      const fallbackSubjectName = selectedAssignmentInfo?.subjectName || selectedSubjectInfo?.name || '';
+      const fallbackTitle = selectedAssignmentInfo?.title || (selectedSubject !== 'ALL' ? `งานวิชา ${selectedSubjectInfo?.label || selectedSubject}` : 'งานที่มอบหมาย');
+      const fallbackMaxScore = selectedAssignmentInfo?.maxScore || 10;
+      const fallbackTeacher = selectedAssignmentInfo?.teacherName || '';
+
+      roomRosterStudents.forEach(student => {
+        const studentSubs = subjectAssignmentSubmissions.filter(s => {
+          const matchNum = student.studentNumber && s.studentNumber && String(s.studentNumber).trim() === student.studentNumber;
+          const matchName = stripThaiPrefix(s.studentName).toLowerCase() === stripThaiPrefix(student.studentName).toLowerCase();
+          return matchNum || matchName;
+        });
+
+        if (studentSubs.length > 0) {
+          if (selectedStatus === 'ค้างส่ง') return;
+          studentSubs.forEach(sub => {
+            if (selectedStatus === 'ALL' || sub.status === selectedStatus) {
+              rows.push({
+                key: `sub-${sub.id}`,
+                type: 'submitted',
+                studentNumber: student.studentNumber || sub.studentNumber,
+                studentName: student.studentName || sub.studentName,
+                gradeLevel: sub.gradeLevel,
+                room: sub.room,
+                submission: sub,
+              });
+            }
+          });
+        } else if (includeMissingInReport && (selectedStatus === 'ALL' || selectedStatus === 'ค้างส่ง')) {
+          rows.push({
+            key: `missing-${student.gradeLevel}-${student.room}-${student.studentNumber}-${student.studentName}`,
+            type: 'missing',
+            studentNumber: student.studentNumber,
+            studentName: student.studentName,
+            gradeLevel: student.gradeLevel,
+            room: student.room,
+            subjectCode: fallbackSubjectCode,
+            subjectName: fallbackSubjectName,
+            assignmentTitle: fallbackTitle,
+            maxScore: fallbackMaxScore,
+            teacherName: fallbackTeacher,
+          });
+        }
+      });
+
+      return rows;
+    }
+
+    filteredSubmissions.forEach(sub => {
+      rows.push({
+        key: `sub-${sub.id}`,
+        type: 'submitted',
+        studentNumber: sub.studentNumber,
+        studentName: sub.studentName,
+        gradeLevel: sub.gradeLevel,
+        room: sub.room,
+        submission: sub,
+      });
+    });
+    return rows;
+  }, [
+    isRoomChecklistReport,
+    roomRosterStudents,
+    subjectAssignmentSubmissions,
+    selectedStatus,
+    includeMissingInReport,
+    selectedAssignmentInfo,
+    selectedSubjectInfo,
+    selectedSubject,
+    filteredSubmissions,
+  ]);
+
+  const roomMissingRows = useMemo(() => {
+    if (!isRoomChecklistReport) return [];
+    return roomRosterStudents.filter(student => {
+      return !subjectAssignmentSubmissions.some(s => {
+        const matchNum = student.studentNumber && s.studentNumber && String(s.studentNumber).trim() === student.studentNumber;
+        const matchName = stripThaiPrefix(s.studentName).toLowerCase() === stripThaiPrefix(student.studentName).toLowerCase();
+        return matchNum || matchName;
+      });
+    });
+  }, [isRoomChecklistReport, roomRosterStudents, subjectAssignmentSubmissions]);
+
+  const exportReportSubmissions = useMemo<Submission[]>(() => {
+    return filteredReportRows.map(row => {
+      if (row.type === 'submitted') return row.submission;
+      return {
+        id: row.key,
+        studentName: row.studentName,
+        studentNumber: row.studentNumber,
+        gradeLevel: row.gradeLevel,
+        room: row.room,
+        teacherName: row.teacherName || '-',
+        subjectCode: row.subjectCode || '-',
+        subjectName: row.subjectName || '-',
+        assignmentId: selectedAssignment !== 'ALL' ? selectedAssignment : '',
+        assignmentName: row.assignmentTitle,
+        workUrl: '-',
+        submittedAt: 'ยังไม่ส่งงาน',
+        score: null,
+        maxScore: row.maxScore,
+        status: 'ค้างส่ง' as any,
+        feedback: 'ยังไม่ส่งงาน',
+      };
+    });
+  }, [filteredReportRows, selectedAssignment]);
+
+  const reportStats = useMemo(() => {
+    const submittedCount = filteredReportRows.filter(r => r.type === 'submitted').length;
+    const missingCount = filteredReportRows.filter(r => r.type === 'missing').length;
+    const gradedSubs = filteredReportRows
+      .filter((r): r is Extract<typeof r, { type: 'submitted' }> => r.type === 'submitted' && r.submission.status === 'ตรวจแล้ว' && r.submission.score !== null);
+    const waitingCount = filteredReportRows
+      .filter(r => r.type === 'submitted' && r.submission.status !== 'ตรวจแล้ว').length;
+    const avgScore = gradedSubs.length > 0
+      ? (gradedSubs.reduce((sum, r) => sum + Number(r.submission.score || 0), 0) / gradedSubs.length).toFixed(1)
+      : '-';
+    return {
+      totalRows: filteredReportRows.length,
+      submittedCount,
+      missingCount,
+      gradedCount: gradedSubs.length,
+      waitingCount,
+      avgScore,
+    };
+  }, [filteredReportRows]);
 
   // Statistics for the searched student (สะท้อนตามวิชาที่เลือกกรอง)
   const studentTotalCount = filteredSubmissions.length;
@@ -444,7 +741,7 @@ export default function SubmissionStatusView({
   const studentWaitingCount = filteredSubmissions.filter(s => s.status === 'รอตรวจ').length;
   const studentTotalEarned = filteredSubmissions.reduce((sum, item) => sum + (item.score || 0), 0);
   const studentTotalMax = filteredSubmissions.reduce((sum, item) => sum + (item.maxScore || 0), 0);
-  const studentPendingCount = pendingAssignments.length;
+  const studentPendingCount = hasSearched ? pendingAssignments.length : roomMissingRows.length;
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
@@ -463,6 +760,7 @@ export default function SubmissionStatusView({
 
   const handleResetAllFilters = () => {
     setSearchTerm('');
+    setSelectedTeacher('ALL');
     setSelectedGrade('ALL');
     setSelectedRoom('ALL');
     setSelectedSubject('ALL');
@@ -489,6 +787,7 @@ export default function SubmissionStatusView({
       });
     } else {
       onNavigateToSubmit({
+        teacherName: selectedTeacher !== 'ALL' ? selectedTeacher : undefined,
         studentName: hasSearched ? detectedStudentInfo.studentName : '',
         studentNumber: hasSearched ? detectedStudentInfo.studentNumber : '',
         gradeLevel: detectedStudentInfo.gradeLevel,
@@ -500,36 +799,43 @@ export default function SubmissionStatusView({
   const activeFilterSummaryLabel = useMemo(() => {
     const parts: string[] = [];
     if (hasSearched) parts.push(searchTerm.trim());
+    if (selectedTeacher !== 'ALL') parts.push(selectedTeacher);
     if (selectedGrade !== 'ALL') parts.push(selectedGrade);
     if (selectedRoom !== 'ALL') parts.push(`ห้อง${selectedRoom}`);
     if (selectedSubjectInfo) parts.push(selectedSubjectInfo.code || selectedSubjectInfo.label);
     if (selectedAssignmentInfo) parts.push(selectedAssignmentInfo.title);
     return parts.join('_') || 'ทั้งหมด';
-  }, [hasSearched, searchTerm, selectedGrade, selectedRoom, selectedSubjectInfo, selectedAssignmentInfo]);
+  }, [hasSearched, searchTerm, selectedTeacher, selectedGrade, selectedRoom, selectedSubjectInfo, selectedAssignmentInfo]);
 
   const handleExportExcel = () => {
     if (!shouldShowResults) {
-      alertService.info('กรุณาค้นหาหรือเลือกตัวกรองก่อน', 'โปรดพิมพ์ชื่อนักเรียน หรือเลือกกรอง ชั้น / ห้อง / วิชา / ใบงาน ก่อนส่งออกข้อมูล');
+      alertService.info('กรุณาค้นหาหรือเลือกตัวกรองก่อน', 'โปรดพิมพ์ชื่อนักเรียน หรือเลือกกรอง วิชา / ใบงาน / ชั้น / ห้อง ก่อนส่งออกข้อมูล');
       return;
     }
-    if (filteredSubmissions.length === 0) {
+    const rowsToExport = exportReportSubmissions.length > 0 ? exportReportSubmissions : filteredSubmissions;
+    if (rowsToExport.length === 0) {
       alertService.info('ไม่มีข้อมูลสำหรับส่งออก', 'ไม่พบรายการส่งงานตามเงื่อนไขที่เลือก');
       return;
     }
-    storageService.exportToExcel(filteredSubmissions, `ตารางส่งงานและคะแนน_${activeFilterSummaryLabel}`);
-    alertService.success('ดาวน์โหลดไฟล์ Excel สำเร็จ', 'ไฟล์ .xlsx ได้รับการบันทึกลงในเครื่องของคุณแล้ว');
+    storageService.exportToExcel(rowsToExport, `รายงานสถานะการส่งงาน_${activeFilterSummaryLabel}`);
+    alertService.success('ดาวน์โหลดไฟล์ Excel สำเร็จ', `ส่งออกรายงานเฉพาะที่เลือก (${rowsToExport.length} รายการ) เรียบร้อยแล้ว`);
   };
 
   const handleExportPdf = () => {
     if (!shouldShowResults) {
-      alertService.info('กรุณาค้นหาหรือเลือกตัวกรองก่อน', 'โปรดพิมพ์ชื่อนักเรียน หรือเลือกกรอง ชั้น / ห้อง / วิชา / ใบงาน ก่อนส่งออกข้อมูล');
+      alertService.info('กรุณาค้นหาหรือเลือกตัวกรองก่อน', 'โปรดพิมพ์ชื่อนักเรียน หรือเลือกกรอง วิชา / ใบงาน / ชั้น / ห้อง ก่อนส่งออกข้อมูล');
       return;
     }
-    if (filteredSubmissions.length === 0) {
+    const rowsToExport = exportReportSubmissions.length > 0 ? exportReportSubmissions : filteredSubmissions;
+    if (rowsToExport.length === 0) {
       alertService.info('ไม่มีข้อมูลสำหรับส่งออก', 'ไม่พบรายการส่งงานตามเงื่อนไขที่เลือก');
       return;
     }
-    storageService.exportToPdf(filteredSubmissions, `ตารางส่งงานและคะแนน_${activeFilterSummaryLabel}`, `รายงานผลการส่งงาน: ${activeFilterSummaryLabel.replace(/_/g, ' • ')}`);
+    storageService.exportToPdf(
+      rowsToExport,
+      `รายงานการส่งงานเฉพาะที่เลือก_${activeFilterSummaryLabel}`,
+      `รายงานเฉพาะที่เลือก: ${activeFilterSummaryLabel.replace(/_/g, ' • ')}`
+    );
   };
 
   return (
@@ -638,97 +944,144 @@ export default function SubmissionStatusView({
             )}
           </div>
 
-          {/* 5 Filters Grid: ชั้น, ห้อง, วิชา, ใบงาน, สถานะ */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 w-full">
-            {/* ชั้น */}
-            <select
-              value={selectedGrade}
-              onChange={(e) => setSelectedGrade(e.target.value)}
-              className="w-full px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
-              title="กรองตามระดับชั้น"
-            >
-              <option value="ALL">🏫 ทุกระดับชั้น</option>
-              {GRADE_LEVELS.map(g => (
-                <option key={g} value={g}>ระดับชั้น {g}</option>
-              ))}
-            </select>
-
-            {/* ห้อง */}
-            <select
-              value={selectedRoom}
-              onChange={(e) => setSelectedRoom(e.target.value)}
-              className="w-full px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
-              title="กรองตามห้องเรียน"
-            >
-              <option value="ALL">🚪 ทุกห้อง (1-14)</option>
-              {ROOMS.map(r => (
-                <option key={r} value={r}>ห้อง {r}</option>
-              ))}
-            </select>
+          {/* 6 Filters Grid: ครูผู้สอน, วิชา, ใบงาน, ชั้น, ห้อง, สถานะ */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 w-full">
+            {/* ครูผู้สอน */}
+            <div>
+              <label className="block text-[11px] font-bold text-teal-900 mb-1 px-1">👩‍🏫 ครูผู้สอน</label>
+              <select
+                value={selectedTeacher}
+                onChange={(e) => {
+                  setSelectedTeacher(e.target.value);
+                  setSelectedSubject('ALL');
+                  setSelectedAssignment('ALL');
+                }}
+                className="w-full px-3 py-2.5 bg-teal-50/45 border border-teal-200/80 rounded-xl text-xs font-semibold text-teal-950 focus:outline-none focus:ring-2 focus:ring-teal-300 cursor-pointer"
+                title="เลือกกรองตามครูผู้สอน"
+              >
+                <option value="ALL">👩‍🏫 ครูทั้งหมด ({availableTeachers.length})</option>
+                {availableTeachers.map(name => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
 
             {/* วิชา (กรองตามรายวิชา) */}
-            <select
-              value={selectedSubject}
-              onChange={(e) => setSelectedSubject(e.target.value)}
-              className="w-full px-3 py-2.5 bg-purple-50/35 border border-purple-200/80 rounded-xl text-xs font-semibold text-violet-950 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
-              title="เลือกกรองตามรายวิชาเพื่อเช็คงานที่ส่งแล้วและงานที่ยังไม่ส่ง"
-            >
-              <option value="ALL">📚 ทุกรายวิชา ({availableSubjects.length})</option>
-              {availableSubjects.map(s => (
-                <option key={s.value} value={s.value}>
-                  {s.label}{hasSearched ? (s.pendingCount > 0 ? ` (ยังไม่ส่ง ${s.pendingCount})` : ' (ส่งครบแล้ว)') : ''}
-                </option>
-              ))}
-            </select>
+            <div>
+              <label className="block text-[11px] font-bold text-violet-900 mb-1 px-1">📚 รายวิชา</label>
+              <select
+                value={selectedSubject}
+                onChange={(e) => setSelectedSubject(e.target.value)}
+                className="w-full px-3 py-2.5 bg-purple-50/35 border border-purple-200/80 rounded-xl text-xs font-semibold text-violet-950 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
+                title="เลือกกรองตามรายวิชา"
+              >
+                <option value="ALL">📚 ทุกรายวิชา ({availableSubjectsWithPending.length})</option>
+                {availableSubjectsWithPending.map(s => (
+                  <option key={s.value} value={s.value}>
+                    {s.label}{hasSearched ? (s.pendingCount > 0 ? ` (ยังไม่ส่ง ${s.pendingCount})` : ' (ส่งครบแล้ว)') : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
 
             {/* ใบงาน (กรองตามใบงาน/ชิ้นงาน) */}
-            <select
-              value={selectedAssignment}
-              onChange={(e) => setSelectedAssignment(e.target.value)}
-              className="w-full px-3 py-2.5 bg-indigo-50/40 border border-indigo-200/80 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-300 cursor-pointer"
-              title="เลือกกรองตามใบงาน / ชิ้นงาน"
-            >
-              <option value="ALL">📝 ทุกใบงาน ({availableAssignments.length})</option>
-              {availableAssignments.map(a => (
-                <option key={a.value} value={a.value}>
-                  {a.label}
-                </option>
-              ))}
-            </select>
+            <div>
+              <label className="block text-[11px] font-bold text-indigo-900 mb-1 px-1">📝 ใบงาน / ชิ้นงาน</label>
+              <select
+                value={selectedAssignment}
+                onChange={(e) => setSelectedAssignment(e.target.value)}
+                className="w-full px-3 py-2.5 bg-indigo-50/40 border border-indigo-200/80 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-300 cursor-pointer"
+                title="เลือกกรองตามใบงาน / ชิ้นงาน"
+              >
+                <option value="ALL">📝 ทุกใบงาน ({availableAssignments.length})</option>
+                {availableAssignments.map(a => (
+                  <option key={a.value} value={a.value}>
+                    {a.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* ชั้น */}
+            <div>
+              <label className="block text-[11px] font-bold text-gray-700 mb-1 px-1">🏫 ระดับชั้น</label>
+              <select
+                value={selectedGrade}
+                onChange={(e) => setSelectedGrade(e.target.value)}
+                className="w-full px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
+                title="กรองตามระดับชั้น"
+              >
+                <option value="ALL">🏫 ทุกระดับชั้น</option>
+                {GRADE_LEVELS.map(g => (
+                  <option key={g} value={g}>ระดับชั้น {g}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* ห้อง */}
+            <div>
+              <label className="block text-[11px] font-bold text-gray-700 mb-1 px-1">🚪 ห้องเรียน</label>
+              <select
+                value={selectedRoom}
+                onChange={(e) => setSelectedRoom(e.target.value)}
+                className="w-full px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
+                title="กรองตามห้องเรียน"
+              >
+                <option value="ALL">🚪 ทุกห้อง (1-14)</option>
+                {ROOMS.map(r => (
+                  <option key={r} value={r}>ห้อง {r}</option>
+                ))}
+              </select>
+            </div>
 
             {/* สถานะ */}
-            <select
-              value={selectedStatus}
-              onChange={(e) => {
-                const val = e.target.value;
-                setSelectedStatus(val);
-                if (val === 'ค้างส่ง') {
-                  setActiveSubTab('pending');
-                } else if (val === 'รอตรวจ' || val === 'ตรวจแล้ว') {
-                  setActiveSubTab('submitted');
-                }
-              }}
-              className="w-full col-span-2 sm:col-span-1 px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
-              title="กรองตามสถานะการส่งงาน"
-            >
-              <option value="ALL">🏷️ สถานะทั้งหมด</option>
-              <option value="ค้างส่ง">⚠️ ค้างส่ง (ยังไม่ส่ง)</option>
-              <option value="รอตรวจ">⏳ รอตรวจ</option>
-              <option value="ตรวจแล้ว">✅ ตรวจแล้ว</option>
-            </select>
+            <div className="col-span-2 sm:col-span-1">
+              <label className="block text-[11px] font-bold text-gray-700 mb-1 px-1">🏷️ สถานะ</label>
+              <select
+                value={selectedStatus}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedStatus(val);
+                  if (val === 'ค้างส่ง' && !isRoomChecklistReport) {
+                    setActiveSubTab('pending');
+                  } else if ((val === 'รอตรวจ' || val === 'ตรวจแล้ว') && activeSubTab === 'pending') {
+                    setActiveSubTab('submitted');
+                  }
+                }}
+                className="w-full px-3 py-2.5 bg-purple-50/25 border border-purple-200/80 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
+                title="กรองตามสถานะการส่งงาน"
+              >
+                <option value="ALL">🏷️ สถานะทั้งหมด</option>
+                <option value="ค้างส่ง">⚠️ ค้างส่ง (ยังไม่ส่ง)</option>
+                <option value="รอตรวจ">⏳ รอตรวจ</option>
+                <option value="ตรวจแล้ว">✅ ตรวจแล้ว</option>
+              </select>
+            </div>
           </div>
         </div>
 
         <div className="text-[11px] text-gray-500 flex items-center justify-between flex-wrap gap-2 px-1">
           <div className="flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-violet-500" />
-            <span>⚡ กรองข้อมูลได้ทันที: เลือกดูตาม ชั้น ห้อง วิชา ใบงาน หรือพิมพ์ชื่อนักเรียนเพื่อดูงานที่ยังไม่ส่งรายบุคคล</span>
+            <span>⚡ เลือก <b>วิชา • ใบงาน • ชั้น • ห้อง</b> เพื่อกรองรายงานเฉพาะที่ต้องการ หรือพิมพ์ชื่อนักเรียนเพื่อดูงานค้างส่งรายบุคคล</span>
           </div>
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap">
             {shouldShowResults && (
-              <span className="text-violet-700 font-semibold">
-                ระดับชั้นที่แสดง: {targetGrade === 'ALL' ? 'ทุกระดับชั้น' : targetGrade}
-              </span>
+              <>
+                <span className="text-violet-700 font-semibold">
+                  ระดับชั้นที่แสดง: {targetGrade === 'ALL' ? 'ทุกระดับชั้น' : targetGrade}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('report')}
+                  className="px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-lg font-bold cursor-pointer flex items-center gap-1"
+                >
+                  <FileText size={11} />
+                  <span>ดูรายงานเฉพาะที่เลือก ({filteredReportRows.length})</span>
+                </button>
+              </>
             )}
             {hasActiveFilter && (
               <button
@@ -820,15 +1173,17 @@ export default function SubmissionStatusView({
                 <AlertCircle size={18} className={studentPendingCount > 0 ? 'text-rose-500 animate-pulse' : 'text-amber-500'} />
               </div>
                 <div className="text-2xl md:text-3xl font-extrabold text-amber-950 flex items-baseline gap-1.5">
-                  <span className={!hasSearched ? 'text-amber-700' : studentPendingCount > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                    {hasSearched ? studentPendingCount : '-'}
+                  <span className={!hasSearched && !isRoomChecklistReport ? 'text-amber-700' : studentPendingCount > 0 ? 'text-rose-600' : 'text-emerald-600'}>
+                    {hasSearched || isRoomChecklistReport ? studentPendingCount : '-'}
                   </span>
-                  <span className="text-xs text-gray-500 font-normal">งาน</span>
+                  <span className="text-xs text-gray-500 font-normal">{hasSearched ? 'งาน' : isRoomChecklistReport ? 'คน' : 'งาน'}</span>
                 </div>
                 <div className="text-[11px] font-medium text-amber-900 mt-0.5">
-                  {!hasSearched
-                    ? '🔍 พิมพ์ชื่อนักเรียนเพื่อเช็คงานค้างส่ง'
-                    : studentPendingCount > 0 ? '🔴 มีงานที่ยังไม่ได้ส่ง (คลิกเพื่อเช็ค)' : '✅ ส่งครบทุกงานแล้ว 🎉'}
+                  {hasSearched
+                    ? (studentPendingCount > 0 ? '🔴 มีงานที่ยังไม่ได้ส่ง (คลิกเพื่อเช็ค)' : '✅ ส่งครบทุกงานแล้ว 🎉')
+                    : isRoomChecklistReport
+                      ? (studentPendingCount > 0 ? `🔴 ยังไม่ส่ง ${studentPendingCount} คนในห้องนี้` : '✅ ส่งครบทุกคนในห้องแล้ว 🎉')
+                      : '🔍 พิมพ์ชื่อ หรือเลือก ชั้น+ห้อง เพื่อเช็ค'}
                 </div>
               </div>
 
@@ -910,9 +1265,9 @@ export default function SubmissionStatusView({
                     )}
                   </button>
 
-                  {availableSubjects.map(subj => {
+                  {availableSubjectsWithPending.map(subj => {
                     const isActive = selectedSubject.toLowerCase() === subj.value.toLowerCase();
-                    const subjSubmittedCount = studentAllSubmissions.filter(s => matchesSubjectFilter(subj.value, s.subjectCode, s.subjectName)).length;
+                    const subjSubmittedCount = studentAllSubmissions.filter(s => matchesSubjectFilter(subj.value, s.subjectCode, s.subjectName, subj.name)).length;
                     return (
                       <button
                         key={subj.value}
@@ -947,7 +1302,7 @@ export default function SubmissionStatusView({
               </div>
             )}
 
-          {/* Sub-Tabs: 1. งานที่ส่งแล้ว / 2. งานที่ค้างส่ง / 3. สรุปรายวิชา */}
+          {/* Sub-Tabs: 1. งานที่ส่งแล้ว / 2. งานที่ค้างส่ง / 3. สรุปรายวิชา / 4. รายงานเฉพาะที่เลือก */}
           <div className="flex items-center justify-between flex-wrap gap-2 border-b border-purple-200/80 pb-1">
             <div className="flex items-center gap-2 flex-wrap">
               {/* Tab 1: งานที่ส่งแล้ว */}
@@ -965,6 +1320,21 @@ export default function SubmissionStatusView({
                 </span>
               </button>
 
+              {/* Tab 4: รายงานเฉพาะที่เลือก */}
+              <button
+                onClick={() => setActiveSubTab('report')}
+                className={`px-4 py-2.5 rounded-2xl text-xs md:text-sm font-bold transition-all cursor-pointer flex items-center gap-2 border ${
+                  activeSubTab === 'report'
+                    ? 'bg-gradient-to-r from-blue-600 to-indigo-600 text-white border-blue-500 shadow-md shadow-blue-200'
+                    : 'bg-white/90 hover:bg-white text-gray-700 border-blue-200'
+                }`}
+              >
+                <span>📊 รายงานเฉพาะที่เลือก</span>
+                <span className={`px-2 py-0.5 rounded-full text-xs font-black ${activeSubTab === 'report' ? 'bg-white/20 text-white' : 'bg-blue-100 text-blue-800'}`}>
+                  {filteredReportRows.length}
+                </span>
+              </button>
+
               {/* Tab 2: งานที่ค้างส่ง */}
               <button
                 onClick={() => setActiveSubTab('pending')}
@@ -974,13 +1344,13 @@ export default function SubmissionStatusView({
                     : 'bg-white/90 hover:bg-white text-gray-700 border-amber-200'
                 }`}
               >
-                <span>⚠️ งานที่ค้างส่ง (ยังไม่ส่ง)</span>
+                <span>⚠️ {isRoomChecklistReport ? 'รายชื่อคนยังไม่ส่ง' : 'งานที่ค้างส่ง (ยังไม่ส่ง)'}</span>
                 <span className={`px-2 py-0.5 rounded-full text-xs font-black ${
                   activeSubTab === 'pending'
                     ? 'bg-white/20 text-white'
-                    : hasSearched && studentPendingCount > 0 ? 'bg-rose-100 text-rose-800 animate-pulse' : 'bg-emerald-100 text-emerald-800'
+                    : (hasSearched || isRoomChecklistReport) && studentPendingCount > 0 ? 'bg-rose-100 text-rose-800 animate-pulse' : 'bg-emerald-100 text-emerald-800'
                 }`}>
-                  {hasSearched ? studentPendingCount : 'เช็ครายบุคคล'}
+                  {hasSearched || isRoomChecklistReport ? studentPendingCount : 'เช็ครายบุคคล'}
                 </span>
               </button>
 
@@ -1323,14 +1693,17 @@ export default function SubmissionStatusView({
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-gray-900">
-                      รายการงานที่ยังไม่ส่ง {targetGrade !== 'ALL' ? `สำหรับชั้น ${targetGrade}` : ''}
+                      {isRoomChecklistReport ? 'รายชื่อนักเรียนที่ยังไม่ส่งงาน' : 'รายการงานที่ยังไม่ส่ง'} {targetGrade !== 'ALL' ? `สำหรับชั้น ${targetGrade}` : ''}
+                      {selectedRoom !== 'ALL' ? ` ห้อง ${selectedRoom}` : ''}
                       {selectedSubject !== 'ALL' && selectedSubjectInfo ? ` • วิชา ${selectedSubjectInfo.label}` : ''}
                       {selectedAssignmentInfo ? ` • ${selectedAssignmentInfo.title}` : ''}
                     </h3>
                     <p className="text-xs text-gray-500">
                       {hasSearched
                         ? <>ตรวจพบงานที่ยังไม่ได้ส่งทั้งหมด <b className="text-rose-600">{pendingAssignments.length}</b> ชิ้นงาน</>
-                        : 'พิมพ์ชื่อนักเรียนในช่องค้นหาด้านบน เพื่อตรวจเช็กงานที่ยังไม่ส่งรายบุคคล'}
+                        : isRoomChecklistReport
+                          ? <>พบนักเรียนที่ยังไม่ส่งในเงื่อนไขที่เลือก <b className="text-rose-600">{roomMissingRows.length}</b> คน (จากรายชื่อทั้งหมด {roomRosterStudents.length} คน)</>
+                          : 'พิมพ์ชื่อนักเรียน หรือเลือก ชั้น + ห้อง เพื่อตรวจเช็กงานที่ยังไม่ส่ง'}
                     </p>
                   </div>
                 </div>
@@ -1343,7 +1716,7 @@ export default function SubmissionStatusView({
                     className="px-3 py-2 bg-amber-50/50 border border-amber-300 rounded-xl text-xs font-semibold text-gray-800 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer"
                   >
                     <option value="ALL">🌟 ทุกรายวิชา ({allPendingAssignments.length} งาน)</option>
-                    {availableSubjects.map(s => (
+                    {availableSubjectsWithPending.map(s => (
                       <option key={s.value} value={s.value}>
                         {s.label}{hasSearched ? ` (${s.pendingCount > 0 ? `ยังไม่ส่ง ${s.pendingCount}` : 'ส่งครบแล้ว'})` : ''}
                       </option>
@@ -1353,22 +1726,90 @@ export default function SubmissionStatusView({
               </div>
 
               {!hasSearched ? (
-                <div className="bg-white/95 rounded-3xl p-10 text-center border border-amber-200 shadow-sm space-y-3">
-                  <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto text-2xl">
-                    🧑‍🎓
+                isRoomChecklistReport ? (
+                  roomMissingRows.length === 0 ? (
+                    <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-emerald-100 rounded-3xl p-10 text-center border-2 border-emerald-300 shadow-xl space-y-3">
+                      <div className="w-16 h-16 rounded-full bg-emerald-500 text-white flex items-center justify-center mx-auto text-3xl">
+                        🎉
+                      </div>
+                      <h4 className="text-lg font-black text-emerald-950">
+                        ส่งครบทุกคนแล้ว! ไม่มีนักเรียนค้างส่งใน {selectedGrade}/{selectedRoom}
+                      </h4>
+                      <p className="text-xs text-emerald-800">
+                        นักเรียนทั้ง {roomRosterStudents.length} คนในห้องนี้มีประวัติการส่งงานครบตามเงื่อนไขที่เลือกแล้ว
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="bg-white/95 rounded-3xl shadow-xl border border-amber-200 overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-amber-50/90 border-b border-amber-200 text-amber-950 font-bold">
+                              <th className="py-3.5 px-4 text-center w-16">เลขที่</th>
+                              <th className="py-3.5 px-4">ชื่อ - นามสกุล</th>
+                              <th className="py-3.5 px-4 text-center">ชั้น/ห้อง</th>
+                              <th className="py-3.5 px-4 text-center">สถานะ</th>
+                              {onNavigateToSubmit && <th className="py-3.5 px-4 text-center">ส่งงาน</th>}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-amber-100/70">
+                            {roomMissingRows.map((stu) => (
+                              <tr key={`${stu.studentNumber}-${stu.studentName}`} className="hover:bg-amber-50/40">
+                                <td className="py-3 px-4 text-center font-bold text-gray-800">{stu.studentNumber || '-'}</td>
+                                <td className="py-3 px-4 font-bold text-gray-900">{stu.studentName}</td>
+                                <td className="py-3 px-4 text-center">
+                                  <span className="px-2 py-0.5 rounded-lg bg-purple-50 text-violet-800 font-bold border border-purple-200">
+                                    {stu.gradeLevel}/{stu.room}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-center">
+                                  <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                    ⚠️ ยังไม่ส่ง
+                                  </span>
+                                </td>
+                                {onNavigateToSubmit && (
+                                  <td className="py-3 px-4 text-center">
+                                    <button
+                                      type="button"
+                                      onClick={() => onNavigateToSubmit({
+                                        studentName: stu.studentName,
+                                        studentNumber: stu.studentNumber,
+                                        gradeLevel: stu.gradeLevel,
+                                        room: stu.room,
+                                        subjectCode: selectedAssignmentInfo?.subjectCode || selectedSubjectInfo?.code || undefined,
+                                        assignmentId: selectedAssignment !== 'ALL' ? selectedAssignment : undefined,
+                                      })}
+                                      className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl font-bold text-[11px] cursor-pointer"
+                                    >
+                                      🚀 ส่งงานนี้
+                                    </button>
+                                  </td>
+                                )}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )
+                ) : (
+                  <div className="bg-white/95 rounded-3xl p-10 text-center border border-amber-200 shadow-sm space-y-3">
+                    <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto text-2xl">
+                      🧑‍🎓
+                    </div>
+                    <h4 className="text-base font-bold text-gray-900">กรุณาพิมพ์ชื่อนักเรียน หรือเลือก ชั้น + ห้อง เพื่อดูรายชื่อผู้ที่ยังไม่ส่ง</h4>
+                    <p className="text-xs text-gray-500 max-w-md mx-auto">
+                      พิมพ์ชื่อนักเรียนเพื่อดูงานค้างส่งรายบุคคล หรือดูรายงานรวมเฉพาะ วิชา / ใบงาน / ชั้น / ห้อง ได้ในแท็บ <b>"📊 รายงานเฉพาะที่เลือก"</b>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubTab('report')}
+                      className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold cursor-pointer"
+                    >
+                      ดูรายงานเฉพาะที่เลือก ({filteredReportRows.length}) →
+                    </button>
                   </div>
-                  <h4 className="text-base font-bold text-gray-900">กรุณาพิมพ์ชื่อนักเรียนเพื่อตรวจสอบงานที่ยังไม่ส่ง</h4>
-                  <p className="text-xs text-gray-500 max-w-md mx-auto">
-                    การตรวจสอบงานค้างส่งต้องระบุชื่อหรือนามสกุลของนักเรียน ส่วนรายการที่ส่งแล้วตาม ชั้น / ห้อง / วิชา / ใบงาน สามารถดูได้ในแท็บ <b>"📑 งานที่ส่งแล้ว"</b>
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setActiveSubTab('submitted')}
-                    className="px-5 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold cursor-pointer"
-                  >
-                    ดูรายการงานที่ส่งแล้ว ({studentTotalCount}) →
-                  </button>
-                </div>
+                )
               ) : pendingAssignments.length === 0 ? (
                 <div className="bg-gradient-to-r from-emerald-50 via-teal-50 to-emerald-100 rounded-3xl p-10 md:p-14 text-center border-2 border-emerald-300 shadow-xl space-y-4">
                   <div className="w-20 h-20 rounded-full bg-emerald-500 text-white flex items-center justify-center mx-auto text-4xl shadow-lg shadow-emerald-200">
@@ -1516,9 +1957,9 @@ export default function SubmissionStatusView({
                     className="px-3 py-1.5 bg-purple-50/50 border border-purple-200 rounded-xl text-xs font-bold text-violet-900 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
                   >
                     <option value="ALL">🌟 ทุกรายวิชา ({subjectGroups.length})</option>
-                    {availableSubjects.map(s => (
+                    {availableSubjectsWithPending.map(s => (
                       <option key={s.value} value={s.value}>
-                        {s.label} ({s.pendingCount > 0 ? `ยังไม่ส่ง ${s.pendingCount}` : 'ครบ'})
+                        {s.label}{hasSearched ? ` (${s.pendingCount > 0 ? `ยังไม่ส่ง ${s.pendingCount}` : 'ครบ'})` : ''}
                       </option>
                     ))}
                   </select>
@@ -1706,6 +2147,235 @@ export default function SubmissionStatusView({
               </div>
             </div>
           )}
+
+          {/* TAB 4: รายงานเฉพาะที่เลือก (FILTERED REPORT BY SUBJECT / ASSIGNMENT / GRADE / ROOM) */}
+          {activeSubTab === 'report' && (
+            <div className="bg-white/95 backdrop-blur-md rounded-3xl shadow-xl shadow-blue-100/30 border border-blue-100/80 overflow-hidden">
+              <div className="p-5 bg-gradient-to-r from-blue-50/90 via-indigo-50/80 to-purple-50/90 border-b border-blue-100 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-base font-extrabold text-gray-900 flex items-center gap-2">
+                      <span>📊 รายงานผลการส่งงานเฉพาะที่เลือก</span>
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-indigo-600 text-white">
+                        {reportStats.totalRows} รายการ
+                      </span>
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-xs">
+                      <span className="px-2.5 py-0.5 rounded-lg bg-white border border-teal-200 font-bold text-teal-900">
+                        👩‍🏫 ครู: {selectedTeacher === 'ALL' ? 'ครูทั้งหมด' : selectedTeacher}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-white border border-purple-200 font-bold text-violet-900">
+                        📚 วิชา: {selectedSubjectInfo?.label || 'ทุกรายวิชา'}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-white border border-indigo-200 font-bold text-indigo-900">
+                        📝 ใบงาน: {selectedAssignmentInfo?.title || 'ทุกใบงาน'}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-white border border-blue-200 font-bold text-blue-900">
+                        🏫 ชั้น: {selectedGrade === 'ALL' ? 'ทุกระดับชั้น' : selectedGrade}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-white border border-teal-200 font-bold text-teal-900">
+                        🚪 ห้อง: {selectedRoom === 'ALL' ? 'ทุกห้อง' : `ห้อง ${selectedRoom}`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isRoomChecklistReport && (
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeMissingInReport}
+                          onChange={(e) => setIncludeMissingInReport(e.target.checked)}
+                          className="rounded text-indigo-600 focus:ring-indigo-400"
+                        />
+                        <span>รวมคนยังไม่ส่งในรายงาน</span>
+                      </label>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleExportExcel}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
+                    >
+                      <FileSpreadsheet size={14} />
+                      <span>ส่งออก Excel รายงานนี้</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportPdf}
+                      className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-rose-500 to-pink-600 hover:from-rose-600 hover:to-pink-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
+                    >
+                      <FileDown size={14} />
+                      <span>พิมพ์ / PDF รายงานนี้</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mini Stats for Filtered Report */}
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+                  <div className="bg-white/90 rounded-2xl p-3 border border-indigo-100">
+                    <div className="text-[11px] text-gray-500 font-semibold">📑 ส่งงานแล้ว</div>
+                    <div className="text-lg font-black text-indigo-900">{reportStats.submittedCount} <span className="text-[11px] font-normal text-gray-500">รายการ</span></div>
+                  </div>
+                  <div className="bg-white/90 rounded-2xl p-3 border border-emerald-100">
+                    <div className="text-[11px] text-gray-500 font-semibold">✅ ตรวจแล้ว</div>
+                    <div className="text-lg font-black text-emerald-700">{reportStats.gradedCount} <span className="text-[11px] font-normal text-gray-500">รายการ</span></div>
+                  </div>
+                  <div className="bg-white/90 rounded-2xl p-3 border border-amber-100">
+                    <div className="text-[11px] text-gray-500 font-semibold">⏳ รอตรวจ</div>
+                    <div className="text-lg font-black text-amber-600">{reportStats.waitingCount} <span className="text-[11px] font-normal text-gray-500">รายการ</span></div>
+                  </div>
+                  <div className="bg-white/90 rounded-2xl p-3 border border-rose-100">
+                    <div className="text-[11px] text-gray-500 font-semibold">⚠️ ยังไม่ส่ง (ในห้อง)</div>
+                    <div className="text-lg font-black text-rose-600">{isRoomChecklistReport ? reportStats.missingCount : '-'}</div>
+                  </div>
+                  <div className="bg-white/90 rounded-2xl p-3 border border-purple-100">
+                    <div className="text-[11px] text-gray-500 font-semibold">🏆 คะแนนเฉลี่ย</div>
+                    <div className="text-lg font-black text-purple-800">{reportStats.avgScore}</div>
+                  </div>
+                </div>
+              </div>
+
+              {filteredReportRows.length === 0 ? (
+                <div className="text-center py-14 px-4 space-y-3">
+                  <div className="w-14 h-14 rounded-2xl bg-blue-50 text-blue-500 flex items-center justify-center mx-auto">
+                    <Search size={28} />
+                  </div>
+                  <h4 className="text-base font-bold text-gray-800">ไม่พบข้อมูลในรายงานตามตัวกรองที่เลือก</h4>
+                  <p className="text-xs text-gray-500">ลองเปลี่ยนตัวกรอง วิชา / ใบงาน / ชั้น / ห้อง ด้านบน</p>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-purple-50/80 border-b border-purple-100 text-[11px] font-bold text-violet-950 uppercase">
+                        <th className="py-3.5 px-3 text-center w-14">เลขที่</th>
+                        <th className="py-3.5 px-4">ชื่อ - นามสกุล</th>
+                        <th className="py-3.5 px-3 text-center">ชั้น/ห้อง</th>
+                        <th className="py-3.5 px-4">รายวิชา & ใบงาน</th>
+                        <th className="py-3.5 px-3 text-center">คะแนน</th>
+                        <th className="py-3.5 px-3 text-center">สถานะ</th>
+                        <th className="py-3.5 px-4 text-center">ผลงาน / การจัดการ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-purple-50">
+                      {filteredReportRows.map((row) => {
+                        if (row.type === 'submitted') {
+                          const sub = row.submission;
+                          return (
+                            <tr key={row.key} className="hover:bg-purple-50/40 transition-colors">
+                              <td className="py-3 px-3 text-center font-bold text-gray-800">{row.studentNumber || '-'}</td>
+                              <td className="py-3 px-4">
+                                <div className="font-bold text-gray-900">{row.studentName}</div>
+                                <div className="text-[10px] text-gray-400">ส่งเมื่อ: {sub.submittedAt}</div>
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                <span className="px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-800 font-bold border border-indigo-200">
+                                  {row.gradeLevel}/{row.room}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 max-w-xs">
+                                <div className="font-semibold text-gray-900 truncate" title={sub.assignmentName}>{sub.assignmentName}</div>
+                                <div className="text-[10px] text-violet-700 font-medium">{sub.subjectCode} {sub.subjectName}</div>
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                {sub.score !== null ? (
+                                  <span className="font-black text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg border border-emerald-200">
+                                    {sub.score} <span className="text-[10px] text-gray-400 font-normal">/ {sub.maxScore}</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-amber-600 font-semibold">- / {sub.maxScore}</span>
+                                )}
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold ${
+                                  sub.status === 'ตรวจแล้ว'
+                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                    : 'bg-amber-100 text-amber-800 border border-amber-200'
+                                }`}>
+                                  {sub.status === 'ตรวจแล้ว' ? '✅ ตรวจแล้ว' : '⏳ รอตรวจ'}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-center">
+                                <div className="flex items-center justify-center gap-1.5">
+                                  {sub.workUrl && (
+                                    <a
+                                      href={sub.workUrl.startsWith('http') ? sub.workUrl : `https://${sub.workUrl}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white border border-blue-200 font-bold text-[11px] inline-flex items-center gap-1 transition-colors"
+                                    >
+                                      <ExternalLink size={11} />
+                                      <span>เปิดงาน</span>
+                                    </a>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => setViewingDetail(sub)}
+                                    className="px-2.5 py-1 rounded-lg bg-violet-50 hover:bg-violet-100 text-violet-800 border border-violet-200 font-bold text-[11px] cursor-pointer"
+                                  >
+                                    👁️ ดูข้อมูล
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        return (
+                          <tr key={row.key} className="bg-amber-50/25 hover:bg-amber-50/45 transition-colors">
+                            <td className="py-3 px-3 text-center font-bold text-gray-500">{row.studentNumber || '-'}</td>
+                            <td className="py-3 px-4">
+                              <div className="font-bold text-gray-800">{row.studentName}</div>
+                              <div className="text-[10px] text-rose-500">ยังไม่มีประวัติการส่งงาน</div>
+                            </td>
+                            <td className="py-3 px-3 text-center">
+                              <span className="px-2 py-0.5 rounded-lg bg-gray-100 text-gray-700 font-bold border border-gray-200">
+                                {row.gradeLevel}/{row.room}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 max-w-xs">
+                              <div className="font-medium text-gray-500 truncate" title={row.assignmentTitle}>{row.assignmentTitle}</div>
+                              {(row.subjectCode || row.subjectName) && (
+                                <div className="text-[10px] text-gray-400">{row.subjectCode} {row.subjectName}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-3 text-center text-gray-400">- / {row.maxScore}</td>
+                            <td className="py-3 px-3 text-center">
+                              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200">
+                                ⚠️ ยังไม่ส่ง
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              {onNavigateToSubmit ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onNavigateToSubmit({
+                                    studentName: row.studentName,
+                                    studentNumber: row.studentNumber,
+                                    gradeLevel: row.gradeLevel,
+                                    room: row.room,
+                                    subjectCode: row.subjectCode || undefined,
+                                    assignmentId: selectedAssignment !== 'ALL' ? selectedAssignment : undefined,
+                                  })}
+                                  className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold text-[11px] cursor-pointer"
+                                >
+                                  🚀 ส่งงานนี้
+                                </button>
+                              ) : (
+                                <span className="text-gray-400">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
@@ -1795,7 +2465,7 @@ export default function SubmissionStatusView({
               <div className="flex justify-between py-1.5 border-b border-gray-100">
                 <span className="text-gray-400">ปีการศึกษา / ภาคเรียน:</span>
                 <span className="font-semibold text-gray-800">
-                  {viewingDetail.academicYear ? `ปีการศึกษา ${viewingDetail.academicYear} (ภาคเรียนที่ ${viewingDetail.semester || '1'})` : 'ปีการศึกษา 2567 (ภาคเรียนที่ 1)'}
+                  {viewingDetail.academicYear ? `ปีการศึกษา ${viewingDetail.academicYear} (ภาคเรียนที่ ${viewingDetail.semester || '1'})` : 'ไม่ระบุปีการศึกษา'}
                 </span>
               </div>
               <div className="flex justify-between py-1.5 border-b border-gray-100">

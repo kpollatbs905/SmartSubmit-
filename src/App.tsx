@@ -22,7 +22,7 @@ import StudentSubmissionView from './components/StudentSubmissionView';
 import SubmissionStatusView from './components/SubmissionStatusView';
 import TeacherPortalView from './components/TeacherPortalView';
 import AdminConfigView from './components/AdminConfigView';
-import { ActiveTab, Submission, Teacher, Assignment, GoogleSheetConfig, GradeLevel } from './types';
+import { ActiveTab, Submission, Teacher, Assignment, GoogleSheetConfig, GradeLevel, StudentRosterItem } from './types';
 import { FOOTER_CREDIT } from './constants';
 import { storageService } from './services/storageService';
 import { alertService } from './services/alertService';
@@ -32,6 +32,7 @@ export default function App() {
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [teachers, setTeachers] = useState<Teacher[]>([]);
   const [assignments, setAssignments] = useState<Assignment[]>([]);
+  const [studentRoster, setStudentRoster] = useState<StudentRosterItem[]>([]);
   const [sheetConfig, setSheetConfig] = useState<GoogleSheetConfig>(() => storageService.getSheetConfig());
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [isAdminAuthenticated, setIsAdminAuthenticated] = useState(false);
@@ -52,6 +53,7 @@ export default function App() {
     setSubmissions(storageService.getSubmissions());
     setTeachers(storageService.getTeachers());
     setAssignments(storageService.getAssignments());
+    setStudentRoster(storageService.getStudentRoster());
     setSheetConfig(storageService.getSheetConfig());
   };
 
@@ -96,7 +98,7 @@ export default function App() {
 
     try {
       setIsSyncing(true);
-      alertService.loading('กำลังซิงค์ข้อมูลกับ Google Sheet...', 'กำลังดาวน์โหลดข้อมูลการส่งงาน ครู และใบงานล่าสุด');
+      alertService.loading('กำลังซิงค์ข้อมูลกับ Google Sheet...', 'กำลังดาวน์โหลดรายชื่อนักเรียน (Sheet1) ข้อมูลการส่งงาน ครู และใบงานล่าสุด');
       const res = await storageService.syncFromGoogleSheet(currentConfig);
       alertService.close();
 
@@ -195,6 +197,7 @@ export default function App() {
             <StudentSubmissionView
               teachers={teachers}
               assignments={assignments}
+              studentRoster={studentRoster}
               sheetConfig={sheetConfig}
               onSubmissionSuccess={refreshAllLocalData}
               onNavigateToStatus={(studentName) => {
@@ -213,6 +216,7 @@ export default function App() {
               submissions={submissions}
               assignments={assignments}
               teachers={teachers}
+              studentRoster={studentRoster}
               sheetConfig={sheetConfig}
               onRefreshData={handleTriggerSync}
               onDataChange={refreshAllLocalData}
@@ -230,6 +234,7 @@ export default function App() {
               teachers={teachers}
               assignments={assignments}
               submissions={submissions}
+              studentRoster={studentRoster}
               sheetConfig={sheetConfig}
               onRefreshData={handleTriggerSync}
               onAssignmentsChange={refreshAllLocalData}
@@ -242,6 +247,7 @@ export default function App() {
               sheetConfig={sheetConfig}
               submissions={submissions}
               teachers={teachers}
+              studentRoster={studentRoster}
               onConfigChange={(newCfg) => setSheetConfig(newCfg)}
               onTriggerSync={handleTriggerSync}
               onDataChange={refreshAllLocalData}

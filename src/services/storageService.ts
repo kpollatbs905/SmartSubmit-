@@ -17,11 +17,22 @@ const STORAGE_KEYS = {
   STUDENT_ROSTER: 'tha_bo_student_roster_v2',
   DELETED_SUBMISSION_IDS: 'tha_bo_deleted_submission_ids_v1',
   DELETED_SUBMISSION_KEYS: 'tha_bo_deleted_submission_keys_v1',
+  ROSTER_SHEET1_SYNC_AT: 'tha_bo_roster_sheet1_sync_at_v1',
 };
 
 export const stripThaiPrefix = (name: string): string => {
   if (!name) return '';
   return name.trim().replace(/^(ด\.ช\.|ด\.ญ\.|เด็กชาย|เด็กหญิง|นาย|นางสาว|น\.ส\.|นาง)\s*/i, '').trim();
+};
+
+export const normalizeTeacherName = (name: string): string => {
+  if (!name) return '';
+  return name
+    .trim()
+    .replace(/^(คุณครู|ครู|อาจารย์|อ\.|ว่าที่\s*ร\.ต\.|ดร\.|นาย|นางสาว|น\.ส\.|นาง)\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 };
 
 export const normalizeRoom = (val: any): string => {
@@ -466,10 +477,29 @@ export const storageService = {
 
   async registerTeacher(teacher: Teacher, config?: GoogleSheetConfig): Promise<{ success: boolean; message: string }> {
     const list = this.getTeachers();
-    if (list.some(t => t.username.toLowerCase() === teacher.username.toLowerCase())) {
+    const normNewName = normalizeTeacherName(teacher.fullName);
+    const existingByNameIdx = list.findIndex(t => normalizeTeacherName(t.fullName) === normNewName);
+
+    const usernameConflict = list.find(
+      (t, idx) => idx !== existingByNameIdx && t.username.toLowerCase() === teacher.username.toLowerCase()
+    );
+    if (usernameConflict) {
       return { success: false, message: 'Username นี้มีอยู่ในระบบแล้ว กรุณาใช้ชื่ออื่น' };
     }
-    list.push(teacher);
+
+    let teacherToSync = teacher;
+    if (existingByNameIdx !== -1) {
+      teacherToSync = {
+        ...list[existingByNameIdx],
+        fullName: teacher.fullName.trim(),
+        department: teacher.department || list[existingByNameIdx].department,
+        username: teacher.username.trim(),
+        password: teacher.password.trim(),
+      };
+      list[existingByNameIdx] = teacherToSync;
+    } else {
+      list.push(teacherToSync);
+    }
     this.saveTeachers(list);
 
     if (config?.scriptUrl) {
@@ -480,7 +510,7 @@ export const storageService = {
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'registerTeacher',
-            teacher,
+            teacher: teacherToSync,
           }),
         });
       } catch (err) {
@@ -488,11 +518,15 @@ export const storageService = {
       }
     }
 
-    return { success: true, message: 'ลงทะเบียนครูผู้สอนเรียบร้อยแล้ว' };
+    return {
+      success: true,
+      message: 'ลงทะเบียนครูผู้สอนเรียบร้อยแล้ว',
+    };
   },
 
   async deleteTeacher(id: string, config?: GoogleSheetConfig): Promise<{ success: boolean; message: string }> {
     const list = this.getTeachers();
+    const target = list.find(t => t.id === id);
     const updated = list.filter(t => t.id !== id);
     this.saveTeachers(updated);
 
@@ -502,7 +536,7 @@ export const storageService = {
           method: 'POST',
           mode: 'no-cors',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'deleteTeacher', id }),
+          body: JSON.stringify({ action: 'deleteTeacher', id, fullName: target?.fullName || '' }),
         });
       } catch (err) {
         console.warn('Delete teacher sync err:', err);
@@ -972,7 +1006,7 @@ export const storageService = {
       const json = await res.json();
 
       if (json.status === 'success' && json.data) {
-        const { submissions, teachers, assignments, subjects: sheetSubjects, sheetId } = json.data;
+        const { submissions, teachers, studentRoster, assignments, subjects: sheetSubjects, sheetId } = json.data;
         let formattedSubmissions: Submission[] = [];
         let formattedAssignments: Assignment[] = [];
 
@@ -1020,15 +1054,34 @@ export const storageService = {
         }
 
         if (Array.isArray(teachers) && teachers.length > 0) {
-          const formattedTeachers: Teacher[] = teachers.map((row: any, i: number) => ({
-            id: row['ID'] || `T-${i}`,
-            fullName: row['ชื่อ-สกุล'] || '',
-            department: row['กลุ่มสาระ'] || '',
-            username: row['Username'] || `user${i}`,
-            password: String(row['Password'] || '1234'),
-            createdAt: row['วันที่สมัคร'] || '',
-          }));
-          this.saveTeachers(formattedTeachers);
+          const formattedTeachers: Teacher[] = teachers
+            .map((row: any, i: number) => ({
+              id: String(row['ID'] || row.id || `T-${i}`).trim(),
+              fullName: String(row['ชื่อ-สกุล'] || row['ชื่อ-นามสกุล'] || row.fullName || '').trim(),
+              department: String(row['กลุ่มสาระ'] || row.department || '').trim() || 'กลุ่มสาระการเรียนรู้วิทยาศาสตร์และเทคโนโลยี',
+              username: String(row['Username'] || row.username || '').trim(),
+              password: String(row['Password'] || row.password || '').trim(),
+              createdAt: String(row['วันที่สมัคร'] || row.createdAt || '').trim(),
+            }))
+            .filter((t: Teacher) => Boolean(t.fullName));
+          if (formattedTeachers.length > 0) {
+            this.saveTeachers(formattedTeachers);
+          }
+        }
+
+        // ซิงค์รายชื่อนักเรียนเป็นห้องจาก Sheet1 เพื่อให้ทุกระบบนำไปใช้งานได้ตรงกัน
+        let cloudRoster: StudentRosterItem[] = [];
+        if (Array.isArray(studentRoster) && studentRoster.length > 0) {
+          cloudRoster = this.mapRawRowsToStudentRoster(studentRoster);
+        } else {
+          const targetSheetId = sheetId || config.sheetId;
+          if (targetSheetId) {
+            cloudRoster = await this.fetchStudentRosterFromGvizSheet1(targetSheetId);
+          }
+        }
+        if (cloudRoster.length > 0) {
+          this.saveStudentRoster(this.sortStudentRoster(cloudRoster));
+          this.setLastRosterSheet1SyncAt(new Date().toLocaleString('th-TH'));
         }
 
         if (Array.isArray(assignments) && assignments.length > 0) {
@@ -1342,7 +1395,175 @@ export const storageService = {
     printWindow.document.write(htmlContent);
   },
 
-  // --- STUDENT ROSTER MANAGEMENT & EXCEL IMPORT ---
+  // --- STUDENT ROSTER MANAGEMENT & SHEET1 SYNC ---
+  getLastRosterSheet1SyncAt(): string | null {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.ROSTER_SHEET1_SYNC_AT);
+    } catch {
+      return null;
+    }
+  },
+
+  setLastRosterSheet1SyncAt(timestamp: string) {
+    try {
+      localStorage.setItem(STORAGE_KEYS.ROSTER_SHEET1_SYNC_AT, timestamp);
+    } catch {
+      // ignore storage quota errors
+    }
+  },
+
+  sortStudentRoster(roster: StudentRosterItem[]): StudentRosterItem[] {
+    const gradeOrder = ['ม.1', 'ม.2', 'ม.3', 'ม.4', 'ม.5', 'ม.6'];
+    return [...(roster || [])].sort((a, b) => {
+      const ga = gradeOrder.indexOf(a.gradeLevel);
+      const gb = gradeOrder.indexOf(b.gradeLevel);
+      if (ga !== gb) return (ga === -1 ? 99 : ga) - (gb === -1 ? 99 : gb);
+      const ra = parseInt(normalizeRoom(a.room), 10) || 999;
+      const rb = parseInt(normalizeRoom(b.room), 10) || 999;
+      if (ra !== rb) return ra - rb;
+      const na = parseInt(String(a.studentNumber || ''), 10) || 999;
+      const nb = parseInt(String(b.studentNumber || ''), 10) || 999;
+      if (na !== nb) return na - nb;
+      return String(a.studentName || '').localeCompare(String(b.studentName || ''), 'th');
+    });
+  },
+
+  mapRawRowsToStudentRoster(rows: any[]): StudentRosterItem[] {
+    return (rows || [])
+      .map((row: any, i: number) => {
+        const studentName = String(
+          row['ชื่อ-นามสกุล'] || row['ชื่อ-สกุล'] || row['ชื่อนักเรียน'] || row.studentName || row.name || ''
+        ).trim();
+        if (!studentName) return null;
+        const gradeRaw = row['ระดับชั้น'] || row['ชั้น'] || row.gradeLevel || row.grade || 'ม.1';
+        const roomRaw = row['ห้อง'] || row['ห้องเรียน'] || row.room || '1';
+        const gradeLevel = normalizeGradeLevel(gradeRaw) || normalizeGradeLevel(roomRaw) || 'ม.1';
+        const room = normalizeRoom(roomRaw) || '1';
+        return {
+          id: String(row['ID'] || row.id || `ROSTER-S1-${i + 1}`).trim(),
+          gradeLevel,
+          room,
+          studentNumber: String(row['เลขที่'] ?? row.studentNumber ?? i + 1).trim(),
+          studentName,
+          academicYear: String(row['ปีการศึกษา'] ?? row.academicYear ?? '2569').trim() || '2569',
+          semester: String(row['ภาคเรียน'] ?? row.semester ?? '2').trim() || '2',
+          importedAt: String(row['วันที่อัปเดต'] || row['วันที่นำเข้า'] || row.importedAt || '').trim(),
+          importedBy: String(row['ผู้นำเข้า'] || row.importedBy || 'Sheet1').trim(),
+        } as StudentRosterItem;
+      })
+      .filter((r): r is StudentRosterItem => Boolean(r));
+  },
+
+  async fetchStudentRosterFromGvizSheet1(sheetId: string): Promise<StudentRosterItem[]> {
+    if (!sheetId) return [];
+    try {
+      const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:json&sheet=Sheet1`;
+      const res = await fetch(gvizUrl);
+      if (!res.ok) return [];
+      const text = await res.text();
+      const match = text.match(/google\.visualization\.Query\.setResponse\(([\s\S]*?)\);?\s*$/);
+      if (!match || !match[1]) return [];
+
+      const parsed = JSON.parse(match[1]);
+      const cols: string[] = (parsed?.table?.cols || []).map((c: any) => String(c?.label || '').trim());
+      const rows: any[] = parsed?.table?.rows || [];
+
+      const nameColIdx = cols.findIndex(h => /ชื่อ.*นามสกุล|ชื่อ.*สกุล|ชื่อนักเรียน|student.*name|name|ชื่อ/i.test(h) && !/ครู|ผู้สอน/i.test(h));
+      const idColIdx = cols.findIndex(h => /^(id|รหัสนักเรียน|รหัส)$/i.test(h));
+      const gradeColIdx = cols.findIndex(h => /ระดับชั้น|ชั้น|grade|level/i.test(h));
+      const roomColIdx = cols.findIndex(h => /ห้องเรียน|ห้อง|room/i.test(h));
+      const numColIdx = cols.findIndex(h => /เลขที่|ลำดับ|no\.?|number/i.test(h));
+      const yearColIdx = cols.findIndex(h => /ปีการศึกษา|ปี|year/i.test(h));
+      const semColIdx = cols.findIndex(h => /ภาคเรียน|เทอม|semester|term/i.test(h));
+      const dateColIdx = cols.findIndex(h => /วันที่|updated|imported/i.test(h));
+      const byColIdx = cols.findIndex(h => /ผู้นำเข้า|importedBy/i.test(h));
+
+      // ต้องมีคอลัมน์ชื่อและอย่างน้อยคอลัมน์ระดับชั้นหรือห้อง เพื่อป้องกันการอ่านผิดชีต
+      if (nameColIdx === -1 || (gradeColIdx === -1 && roomColIdx === -1)) {
+        return [];
+      }
+
+      const extracted: StudentRosterItem[] = [];
+      rows.forEach((r: any, idx: number) => {
+        const cells = r?.c || [];
+        const val = (ci: number) => (ci >= 0 && cells[ci] && cells[ci].v !== null && cells[ci].v !== undefined)
+          ? String(cells[ci].f || cells[ci].v).trim()
+          : '';
+        const studentName = val(nameColIdx);
+        if (!studentName || /^ชื่อ.*สกุล$|^ชื่อ.*นามสกุล$|^id$/i.test(studentName)) return;
+        const rawGrade = val(gradeColIdx);
+        const rawRoom = val(roomColIdx);
+        const gradeLevel = normalizeGradeLevel(rawGrade) || normalizeGradeLevel(rawRoom) || 'ม.1';
+        const room = normalizeRoom(rawRoom) || '1';
+        extracted.push({
+          id: val(idColIdx) || `ROSTER-S1-${idx + 1}`,
+          gradeLevel,
+          room,
+          studentNumber: val(numColIdx) || String(idx + 1),
+          studentName,
+          academicYear: val(yearColIdx) || '2569',
+          semester: val(semColIdx) || '2',
+          importedAt: val(dateColIdx) || '',
+          importedBy: val(byColIdx) || 'Sheet1',
+        });
+      });
+
+      return extracted;
+    } catch {
+      return [];
+    }
+  },
+
+  mergeStudentRoster(
+    existing: StudentRosterItem[],
+    incoming: StudentRosterItem[],
+    mode: 'merge' | 'replaceRoom' | 'replaceAll' = 'merge',
+    target?: { gradeLevel?: GradeLevel; room?: string }
+  ): StudentRosterItem[] {
+    let base: StudentRosterItem[] = [];
+    if (mode === 'replaceAll') {
+      base = [];
+    } else if (mode === 'replaceRoom') {
+      const targetRooms = new Set<string>();
+      if (target?.gradeLevel && target?.room) {
+        targetRooms.add(`${target.gradeLevel}_${normalizeRoom(target.room)}`);
+      }
+      incoming.forEach(item => {
+        targetRooms.add(`${item.gradeLevel}_${normalizeRoom(item.room)}`);
+      });
+      base = (existing || []).filter(r => !targetRooms.has(`${r.gradeLevel}_${normalizeRoom(r.room)}`));
+    } else {
+      base = [...(existing || [])];
+    }
+
+    const map = new Map<string, StudentRosterItem>();
+    const toKey = (r: StudentRosterItem) =>
+      `${r.gradeLevel}_${normalizeRoom(r.room)}_${stripThaiPrefix(r.studentName).toLowerCase()}`;
+
+    base.forEach(item => {
+      if (!item.studentName) return;
+      map.set(toKey(item), {
+        ...item,
+        room: normalizeRoom(item.room) || item.room,
+        studentNumber: String(item.studentNumber || '').trim(),
+      });
+    });
+
+    incoming.forEach(item => {
+      if (!item.studentName) return;
+      const key = toKey(item);
+      const prev = map.get(key);
+      map.set(key, {
+        ...item,
+        id: prev?.id || item.id || `ROSTER-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        room: normalizeRoom(item.room) || item.room,
+        studentNumber: String(item.studentNumber || '').trim(),
+      });
+    });
+
+    return this.sortStudentRoster(Array.from(map.values()));
+  },
+
   getStudentRoster(): StudentRosterItem[] {
     try {
       const data = localStorage.getItem(STORAGE_KEYS.STUDENT_ROSTER);
@@ -1360,92 +1581,394 @@ export const storageService = {
   },
 
   saveStudentRoster(roster: StudentRosterItem[]) {
-    const normalized = (roster || []).map(item => ({
-      ...item,
-      room: normalizeRoom(item.room) || item.room,
-      studentNumber: String(item.studentNumber || '').trim(),
-    }));
+    const normalized = this.sortStudentRoster(
+      (roster || []).map(item => ({
+        ...item,
+        room: normalizeRoom(item.room) || item.room,
+        studentNumber: String(item.studentNumber || '').trim(),
+      }))
+    );
     localStorage.setItem(STORAGE_KEYS.STUDENT_ROSTER, JSON.stringify(normalized));
   },
 
-  deleteStudentFromRoster(rosterId: string) {
+  async deleteStudentFromRoster(rosterId: string, config?: GoogleSheetConfig) {
     const list = this.getStudentRoster();
     const filtered = list.filter(r => r.id !== rosterId);
     this.saveStudentRoster(filtered);
+
+    const cfg = config || this.getSheetConfig();
+    if (cfg?.scriptUrl) {
+      try {
+        await fetch(cfg.scriptUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'deleteStudentRosterFromSheet1',
+            ids: [rosterId],
+          }),
+        });
+      } catch (err) {
+        console.warn('Delete student from Sheet1 err:', err);
+      }
+    }
   },
 
-  updateStudentInRoster(rosterId: string, updates: Partial<StudentRosterItem>) {
+  async updateStudentInRoster(rosterId: string, updates: Partial<StudentRosterItem>, config?: GoogleSheetConfig) {
     const list = this.getStudentRoster();
-    const updated = list.map(r => r.id === rosterId ? { ...r, ...updates } : r);
+    let updatedItem: StudentRosterItem | undefined;
+    const updated = list.map(r => {
+      if (r.id === rosterId) {
+        updatedItem = {
+          ...r,
+          ...updates,
+          room: normalizeRoom(updates.room ?? r.room) || r.room,
+          studentNumber: String(updates.studentNumber ?? r.studentNumber ?? '').trim(),
+        };
+        return updatedItem;
+      }
+      return r;
+    });
     this.saveStudentRoster(updated);
+
+    const cfg = config || this.getSheetConfig();
+    if (cfg?.scriptUrl && updatedItem) {
+      try {
+        await fetch(cfg.scriptUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'updateStudentInSheet1',
+            id: rosterId,
+            updates: updatedItem,
+          }),
+        });
+      } catch (err) {
+        console.warn('Update student in Sheet1 err:', err);
+      }
+    }
   },
 
-  deleteMultipleStudentsFromRoster(rosterIds: string[]) {
+  async deleteMultipleStudentsFromRoster(rosterIds: string[], config?: GoogleSheetConfig) {
     const list = this.getStudentRoster();
     const filtered = list.filter(r => !rosterIds.includes(r.id));
     this.saveStudentRoster(filtered);
+
+    const cfg = config || this.getSheetConfig();
+    if (cfg?.scriptUrl && rosterIds.length > 0) {
+      try {
+        await fetch(cfg.scriptUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'deleteStudentRosterFromSheet1',
+            ids: rosterIds,
+          }),
+        });
+      } catch (err) {
+        console.warn('Delete multiple students from Sheet1 err:', err);
+      }
+    }
   },
 
-  deleteRosterByRoom(gradeLevel: string, room: string, academicYear?: string, semester?: string) {
+  async deleteRosterByRoom(
+    gradeLevel: string,
+    room: string,
+    academicYear?: string,
+    semester?: string,
+    config?: GoogleSheetConfig
+  ) {
+    const normRoom = normalizeRoom(room) || room;
     const list = this.getStudentRoster();
     const filtered = list.filter(r => {
       const matchGrade = r.gradeLevel === gradeLevel;
-      const matchRoom = r.room === room;
+      const matchRoom = (normalizeRoom(r.room) || r.room) === normRoom;
       const matchYear = !academicYear || academicYear === 'ALL' || r.academicYear === academicYear;
       const matchSem = !semester || semester === 'ALL' || r.semester === semester;
       return !(matchGrade && matchRoom && matchYear && matchSem);
     });
     this.saveStudentRoster(filtered);
+
+    const cfg = config || this.getSheetConfig();
+    if (cfg?.scriptUrl) {
+      try {
+        await fetch(cfg.scriptUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'deleteStudentRosterFromSheet1',
+            gradeLevel,
+            room: normRoom,
+            academicYear: academicYear || 'ALL',
+            semester: semester || 'ALL',
+          }),
+        });
+      } catch (err) {
+        console.warn('Delete room roster from Sheet1 err:', err);
+      }
+    }
   },
 
-  // ดาวน์โหลดไฟล์แม่แบบ Excel สำหรับอัปโหลดรายชื่อนักเรียน
-  downloadStudentRosterTemplate(gradeLevel = 'ม.1', room = '1') {
+  // แปลงข้อความที่วางทีละบรรทัดเป็นรายชื่อนักเรียนทั้งห้อง (รองรับ: "1. ด.ช. ..." หรือ "1, ด.ช. ..." หรือชื่อบรรทัดละ 1 คน)
+  parseStudentRosterFromText(
+    rawText: string,
+    defaults: { gradeLevel: GradeLevel; room: string; academicYear: string; semester: string }
+  ): Array<{
+    studentNumber: string;
+    studentName: string;
+    gradeLevel: GradeLevel;
+    room: string;
+    academicYear: string;
+    semester: string;
+  }> {
+    const lines = rawText
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean);
+
+    const results: Array<{
+      studentNumber: string;
+      studentName: string;
+      gradeLevel: GradeLevel;
+      room: string;
+      academicYear: string;
+      semester: string;
+    }> = [];
+
+    lines.forEach((line) => {
+      if (/^(เลขที่|ลำดับ|ชื่อ.*นามสกุล|ชื่อ.*สกุล)/i.test(line)) return;
+
+      let studentNumber = '';
+      let studentName = '';
+
+      // รูปแบบคั่นด้วย Tab, comma หรือ pipe เช่น "1\tด.ช. กิตติศักดิ์..." หรือ "1, ด.ช. กิตติศักดิ์..."
+      if (/[\t,|]/.test(line)) {
+        const parts = line.split(/[\t,|]/).map(p => p.trim()).filter(Boolean);
+        if (parts.length >= 2 && /^\d+$/.test(parts[0])) {
+          studentNumber = parts[0];
+          studentName = parts[1];
+        } else {
+          studentName = parts[0] || '';
+        }
+      } else {
+        // รูปแบบ "1. ด.ช. ..." หรือ "1) ด.ช. ..." หรือ "1 ด.ช. ..."
+        const numMatch = line.match(/^(\d+)[\.\)\-\s]+(.+)$/);
+        if (numMatch) {
+          studentNumber = numMatch[1].trim();
+          studentName = numMatch[2].trim();
+        } else {
+          studentName = line;
+        }
+      }
+
+      if (!studentName) return;
+
+      results.push({
+        studentNumber: studentNumber || String(results.length + 1),
+        studentName,
+        gradeLevel: defaults.gradeLevel,
+        room: normalizeRoom(defaults.room) || defaults.room,
+        academicYear: defaults.academicYear,
+        semester: defaults.semester,
+      });
+    });
+
+    return results;
+  },
+
+  // อัปโหลดรายชื่อนักเรียนเป็นห้องขึ้น Sheet1 เพื่อให้ทุกระบบนำไปใช้งานร่วมกัน
+  async uploadStudentRosterToSheet1(
+    students: Array<{
+      id?: string;
+      studentNumber: string;
+      studentName: string;
+      gradeLevel: GradeLevel;
+      room: string;
+      academicYear: string;
+      semester: string;
+      importedAt?: string;
+      importedBy?: string;
+    }>,
+    config?: GoogleSheetConfig,
+    options?: {
+      mode?: 'merge' | 'replaceRoom' | 'replaceAll';
+      targetGrade?: GradeLevel;
+      targetRoom?: string;
+      teacherName?: string;
+    }
+  ): Promise<{ success: boolean; count: number; totalCount: number; syncedToCloud: boolean; roster: StudentRosterItem[]; message: string }> {
+    const mode = options?.mode || 'merge';
+    const nowStr = new Date().toLocaleString('th-TH');
+
+    const incomingItems: StudentRosterItem[] = (students || [])
+      .filter(s => Boolean(String(s.studentName || '').trim()))
+      .map((s, idx) => ({
+        id: s.id || `ROSTER-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        studentNumber: String(s.studentNumber || idx + 1).trim(),
+        studentName: String(s.studentName || '').trim(),
+        gradeLevel: s.gradeLevel,
+        room: normalizeRoom(s.room) || s.room,
+        academicYear: String(s.academicYear || '2569').trim(),
+        semester: String(s.semester || '2').trim(),
+        importedAt: s.importedAt || nowStr,
+        importedBy: s.importedBy || options?.teacherName || 'ผู้ดูแลระบบ',
+      }));
+
+    if (incomingItems.length === 0) {
+      return {
+        success: false,
+        count: 0,
+        totalCount: this.getStudentRoster().length,
+        syncedToCloud: false,
+        roster: this.getStudentRoster(),
+        message: 'ไม่มีรายชื่อนักเรียนสำหรับอัปโหลดขึ้น Sheet1',
+      };
+    }
+
+    const mergedRoster = this.mergeStudentRoster(
+      this.getStudentRoster(),
+      incomingItems,
+      mode,
+      { gradeLevel: options?.targetGrade, room: options?.targetRoom }
+    );
+    this.saveStudentRoster(mergedRoster);
+
+    const cfg = config || this.getSheetConfig();
+    let syncedToCloud = false;
+
+    if (cfg?.scriptUrl) {
+      try {
+        await fetch(cfg.scriptUrl, {
+          method: 'POST',
+          mode: 'no-cors',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({
+            action: 'uploadStudentRosterToSheet1',
+            sheetName: 'Sheet1',
+            mode,
+            targetGrade: options?.targetGrade || '',
+            targetRoom: options?.targetRoom ? (normalizeRoom(options.targetRoom) || options.targetRoom) : '',
+            teacherName: options?.teacherName || 'ผู้ดูแลระบบ',
+            students: mode === 'replaceAll' ? mergedRoster : incomingItems,
+          }),
+        });
+        syncedToCloud = true;
+        this.setLastRosterSheet1SyncAt(nowStr);
+      } catch (err) {
+        console.warn('Upload student roster to Sheet1 err:', err);
+      }
+    }
+
+    return {
+      success: true,
+      count: incomingItems.length,
+      totalCount: mergedRoster.length,
+      syncedToCloud,
+      roster: mergedRoster,
+      message: syncedToCloud
+        ? `อัปโหลดรายชื่อนักเรียนจำนวน ${incomingItems.length} คน ขึ้น Sheet1 สำเร็จ (รวมทั้งหมด ${mergedRoster.length} คน) พร้อมใช้งานในทุกระบบแล้ว ✨`
+        : `บันทึกรายชื่อนักเรียนจำนวน ${incomingItems.length} คน ในเครื่องแล้ว (กรุณาตั้งค่า Web App URL เพื่อส่งขึ้น Sheet1)`,
+    };
+  },
+
+  // ดึงรายชื่อนักเรียนทั้งหมดจาก Sheet1 มาอัปเดตในระบบ
+  async fetchStudentRosterFromSheet1(config?: GoogleSheetConfig): Promise<{ success: boolean; roster: StudentRosterItem[]; count: number; message: string }> {
+    const cfg = config || this.getSheetConfig();
+    let cloudRoster: StudentRosterItem[] = [];
+
+    // 1. ดึงจาก Apps Script action=getStudentRosterSheet1
+    if (cfg?.scriptUrl) {
+      try {
+        const url = `${cfg.scriptUrl}${cfg.scriptUrl.includes('?') ? '&' : '?'}action=getStudentRosterSheet1&t=${Date.now()}`;
+        const res = await fetch(url);
+        const json = await res.json();
+        if (json?.status === 'success' && json?.data) {
+          const raw = json.data.studentRoster || [];
+          if (Array.isArray(raw) && raw.length > 0) {
+            cloudRoster = this.mapRawRowsToStudentRoster(raw);
+          }
+        }
+      } catch (err) {
+        console.warn('Apps Script getStudentRosterSheet1 fallback:', err);
+      }
+    }
+
+    // 2. Fallback: อ่านตรงจาก Sheet1 ผ่าน Google Visualization API
+    if (cloudRoster.length === 0 && cfg?.sheetId) {
+      cloudRoster = await this.fetchStudentRosterFromGvizSheet1(cfg.sheetId);
+    }
+
+    if (cloudRoster.length > 0) {
+      const sorted = this.sortStudentRoster(cloudRoster);
+      this.saveStudentRoster(sorted);
+      this.setLastRosterSheet1SyncAt(new Date().toLocaleString('th-TH'));
+      return {
+        success: true,
+        roster: sorted,
+        count: sorted.length,
+        message: `ดึงรายชื่อนักเรียนจาก Sheet1 สำเร็จทั้งหมด ${sorted.length} คน และอัปเดตให้ทุกระบบแล้ว ✨`,
+      };
+    }
+
+    return {
+      success: false,
+      roster: this.getStudentRoster(),
+      count: 0,
+      message: 'ยังไม่พบรายชื่อนักเรียนใน Sheet1 กรุณาอัปโหลดรายชื่อนักเรียนเป็นห้องขึ้น Sheet1 ก่อน หรือตรวจสอบว่าได้อัปเดตโค้ด Apps Script แล้ว',
+    };
+  },
+
+  // ดาวน์โหลดไฟล์แม่แบบ Excel สำหรับอัปโหลดรายชื่อนักเรียนเป็นห้องขึ้น Sheet1
+  downloadStudentRosterTemplate(gradeLevel = 'ม.1', room = '1', academicYear = '2569', semester = '2') {
     const templateData = [
       {
         'เลขที่': 1,
         'ชื่อ-นามสกุล': 'ด.ช. ภูริพัฒน์ วงศ์สว่าง',
         'ระดับชั้น': gradeLevel,
         'ห้อง': room,
-        'ปีการศึกษา': '2567',
-        'ภาคเรียน': '1',
+        'ปีการศึกษา': academicYear,
+        'ภาคเรียน': semester,
       },
       {
         'เลขที่': 2,
         'ชื่อ-นามสกุล': 'ด.ช. กิตติศักดิ์ เจริญพร',
         'ระดับชั้น': gradeLevel,
         'ห้อง': room,
-        'ปีการศึกษา': '2567',
-        'ภาคเรียน': '1',
+        'ปีการศึกษา': academicYear,
+        'ภาคเรียน': semester,
       },
       {
         'เลขที่': 3,
         'ชื่อ-นามสกุล': 'ด.ญ. กัญญารัตน์ มณีฉาย',
         'ระดับชั้น': gradeLevel,
         'ห้อง': room,
-        'ปีการศึกษา': '2567',
-        'ภาคเรียน': '1',
+        'ปีการศึกษา': academicYear,
+        'ภาคเรียน': semester,
       },
       {
         'เลขที่': 4,
         'ชื่อ-นามสกุล': 'ด.ญ. ณัฐธิดา สุขเกษม',
         'ระดับชั้น': gradeLevel,
         'ห้อง': room,
-        'ปีการศึกษา': '2567',
-        'ภาคเรียน': '1',
+        'ปีการศึกษา': academicYear,
+        'ภาคเรียน': semester,
       },
       {
         'เลขที่': 5,
         'ชื่อ-นามสกุล': 'ด.ช. ธนกฤต ศรีบุญเรือง',
         'ระดับชั้น': gradeLevel,
         'ห้อง': room,
-        'ปีการศึกษา': '2567',
-        'ภาคเรียน': '1',
+        'ปีการศึกษา': academicYear,
+        'ภาคเรียน': semester,
       },
     ];
 
     const worksheet = XLSX.utils.json_to_sheet(templateData);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, `รายชื่อ_${gradeLevel}_ห้อง${room}`);
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Sheet1');
 
     worksheet['!cols'] = [
       { wch: 8 },  // เลขที่
@@ -1456,7 +1979,7 @@ export const storageService = {
       { wch: 10 }, // ภาคเรียน
     ];
 
-    XLSX.writeFile(workbook, `แม่แบบรายชื่อนักเรียน_${gradeLevel}_ห้อง${room}.xlsx`);
+    XLSX.writeFile(workbook, `แม่แบบรายชื่อนักเรียน_${gradeLevel}_ห้อง${room}_Sheet1.xlsx`);
   },
 
   // แยกวิเคราะห์ไฟล์ Excel ที่อัปโหลดเข้ามา
@@ -1561,7 +2084,7 @@ export const storageService = {
     }
   },
 
-  // บันทึกนำเข้ารายชื่อนักเรียนลงระบบ
+  // บันทึกนำเข้ารายชื่อนักเรียนลงระบบและอัปโหลดขึ้น Sheet1 เสมอ เพื่อให้ทุกระบบนำไปใช้ได้
   async importStudentsToRoster(
     students: Array<{
       studentNumber: string;
@@ -1575,44 +2098,24 @@ export const storageService = {
       teacherName?: string;
       targetAssignment?: Assignment;
       createSubmissions?: boolean;
+      replaceRoom?: boolean;
       config?: GoogleSheetConfig;
     }
-  ): Promise<{ success: boolean; count: number; message: string }> {
+  ): Promise<{ success: boolean; count: number; syncedToCloud?: boolean; message: string }> {
     if (!students || students.length === 0) {
       return { success: false, count: 0, message: 'ไม่มีข้อมูลนักเรียนที่จะนำเข้า' };
     }
 
-    const currentRoster = this.getStudentRoster();
     const importedAt = new Date().toLocaleString('th-TH');
+    const cfg = options.config || this.getSheetConfig();
 
-    // อัปเดต Roster ของห้อง
-    const newRosterItems: StudentRosterItem[] = students.map((s, idx) => ({
-      id: `ROSTER-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
-      studentNumber: s.studentNumber,
-      studentName: s.studentName,
-      gradeLevel: s.gradeLevel,
-      room: s.room,
-      academicYear: s.academicYear,
-      semester: s.semester,
-      importedAt,
-      importedBy: options.teacherName || 'ครูผู้สอน',
-    }));
-
-    // รวมรายชื่อ
-    const combinedRoster = [...currentRoster];
-    newRosterItems.forEach(item => {
-      const existingIdx = combinedRoster.findIndex(r => 
-        r.studentName.toLowerCase() === item.studentName.toLowerCase() &&
-        r.gradeLevel === item.gradeLevel &&
-        r.room === item.room
-      );
-      if (existingIdx !== -1) {
-        combinedRoster[existingIdx] = item;
-      } else {
-        combinedRoster.push(item);
-      }
+    // อัปโหลดรายชื่อนักเรียนขึ้น Sheet1 และบันทึกลง LocalStorage พร้อมกัน
+    const uploadRes = await this.uploadStudentRosterToSheet1(students, cfg, {
+      mode: options.replaceRoom ? 'replaceRoom' : 'merge',
+      targetGrade: students[0]?.gradeLevel,
+      targetRoom: students[0]?.room,
+      teacherName: options.teacherName || 'ครูผู้สอน',
     });
-    this.saveStudentRoster(combinedRoster);
 
     // หากเลือกสร้างรายการส่งงาน/ติดตามผลงานสำหรับใบงานที่เลือก
     let createdSubmissionsCount = 0;
@@ -1621,12 +2124,11 @@ export const storageService = {
       const currentSubmissions = this.getSubmissions();
 
       students.forEach((s) => {
-        // เช็คว่ามีรายการส่งงานนี้อยู่แล้วหรือไม่
         const exists = currentSubmissions.some(sub => 
           sub.assignmentId === assignment.id &&
           sub.studentName.toLowerCase() === s.studentName.toLowerCase() &&
           sub.gradeLevel === s.gradeLevel &&
-          sub.room === s.room
+          normalizeRoom(sub.room) === normalizeRoom(s.room)
         );
 
         if (!exists) {
@@ -1635,7 +2137,7 @@ export const storageService = {
             studentName: s.studentName,
             studentNumber: s.studentNumber,
             gradeLevel: s.gradeLevel,
-            room: s.room,
+            room: normalizeRoom(s.room) || s.room,
             submittedAt: importedAt,
             teacherName: assignment.teacherName,
             subjectCode: assignment.subjectCode,
@@ -1645,8 +2147,8 @@ export const storageService = {
             maxScore: assignment.maxScore,
             workType: assignment.workType || 'ใบงาน/แบบฝึกหัด',
             sampleUrl: assignment.sampleUrl,
-            academicYear: s.academicYear || assignment.academicYear || '2567',
-            semester: s.semester || assignment.semester || '1',
+            academicYear: s.academicYear || assignment.academicYear || '2569',
+            semester: s.semester || assignment.semester || '2',
             workUrl: '',
             score: null,
             status: 'รอตรวจ',
@@ -1658,16 +2160,17 @@ export const storageService = {
 
       this.saveSubmissions(currentSubmissions);
 
-      // ซิงค์ไปยัง Google Sheet ถ้ามี scriptUrl
-      if (options.config?.scriptUrl) {
+      // ซิงค์รายการส่งงานไปยังชีต Submissions ด้วย (ถ้าตั้งค่า scriptUrl ไว้)
+      if (cfg?.scriptUrl && createdSubmissionsCount > 0) {
         try {
-          await fetch(options.config.scriptUrl, {
+          await fetch(cfg.scriptUrl, {
             method: 'POST',
             mode: 'no-cors',
             headers: { 'Content-Type': 'text/plain;charset=utf-8' },
             body: JSON.stringify({
               action: 'batchImportStudents',
               students,
+              mode: options.replaceRoom ? 'replaceRoom' : 'merge',
               assignmentId: assignment.id,
               teacherName: options.teacherName,
             }),
@@ -1681,9 +2184,10 @@ export const storageService = {
     return {
       success: true,
       count: students.length,
+      syncedToCloud: uploadRes.syncedToCloud,
       message: options.createSubmissions && options.targetAssignment
-        ? `นำเข้ารายชื่อนักเรียนสำเร็จ ${students.length} คน พร้อมสร้างรายการติดตามงานสำหรับ "${options.targetAssignment.title}" (${createdSubmissionsCount} รายการใหม่) 🎉`
-        : `บันทึกนำเข้ารายชื่อนักเรียนจำนวน ${students.length} คน เข้าสู่ระบบเรียบร้อยแล้ว ✨`,
+        ? `อัปโหลดรายชื่อนักเรียน ${students.length} คน ขึ้น Sheet1 และสร้างรายการติดตามงาน "${options.targetAssignment.title}" (${createdSubmissionsCount} รายการใหม่) สำเร็จ 🎉`
+        : uploadRes.message,
     };
   }
 };

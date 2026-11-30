@@ -26,14 +26,15 @@ import {
   Check
 } from 'lucide-react';
 import Swal from 'sweetalert2';
-import { Submission, GradeLevel, Teacher, Assignment, GoogleSheetConfig } from '../types';
+import { Submission, GradeLevel, Teacher, Assignment, GoogleSheetConfig, StudentRosterItem } from '../types';
 import { GRADE_LEVELS, ROOMS, SEMESTERS } from '../constants';
 import { alertService } from '../services/alertService';
-import { storageService } from '../services/storageService';
+import { storageService, normalizeTeacherName, normalizeRoom } from '../services/storageService';
 
 interface Props {
   teachers: Teacher[];
   assignments: Assignment[];
+  studentRoster?: StudentRosterItem[];
   sheetConfig: GoogleSheetConfig;
   onSubmissionSuccess: () => void;
   onNavigateToStatus: (studentName?: string) => void;
@@ -52,6 +53,7 @@ interface Props {
 export default function StudentSubmissionView({
   teachers,
   assignments,
+  studentRoster = [],
   sheetConfig,
   onSubmissionSuccess,
   onNavigateToStatus,
@@ -61,7 +63,7 @@ export default function StudentSubmissionView({
   // รวมรายการปีการศึกษา โดยเริ่มต้นที่ 2569 ตามด้วยปีการศึกษาที่ครูใส่งานไว้ในระบบ
   const availableYears = useMemo(() => {
     const subjects = storageService.getSubjects();
-    const roster = storageService.getStudentRoster();
+    const roster = studentRoster.length > 0 ? studentRoster : storageService.getStudentRoster();
     const yearSet = new Set<string>(['2569']);
 
     assignments.forEach((a) => {
@@ -82,7 +84,7 @@ export default function StudentSubmissionView({
       .sort((a, b) => (parseInt(b, 10) || 0) - (parseInt(a, 10) || 0));
 
     return ['2569', ...otherTeacherYears];
-  }, [assignments]);
+  }, [assignments, studentRoster]);
 
   // ค่าปีการศึกษาและภาคเรียนเริ่มต้น: ปีการศึกษา 2569 ภาคเรียนที่ 2
   const [academicYear, setAcademicYear] = useState<string>('2569');
@@ -130,16 +132,17 @@ export default function StudentSubmissionView({
     }
   }, [prefillAssignment, assignments]);
 
-  // Query student names in the chosen classroom (from uploaded student roster + existing submissions)
+  // Query student names in the chosen classroom (from Sheet1 student roster + existing submissions)
   const availableRoomStudents = React.useMemo(() => {
-    const rosterList = storageService.getStudentRoster();
+    const rosterList = studentRoster.length > 0 ? studentRoster : storageService.getStudentRoster();
     const allSubs = storageService.getSubmissions();
+    const normSelectedRoom = normalizeRoom(room) || room;
 
     const studentMap = new Map<string, { id: string; studentNumber: string; studentName: string; source: 'roster' | 'submission' }>();
 
-    // 1. First priority: from uploaded student roster
+    // 1. First priority: from uploaded student roster (Sheet1)
     rosterList
-      .filter(r => r.gradeLevel === gradeLevel && r.room === room)
+      .filter(r => r.gradeLevel === gradeLevel && (normalizeRoom(r.room) || r.room) === normSelectedRoom)
       .forEach(r => {
         const key = r.studentName.trim().toLowerCase();
         if (!studentMap.has(key)) {
@@ -154,7 +157,7 @@ export default function StudentSubmissionView({
 
     // 2. Second priority: from previous submissions in this grade & room
     allSubs
-      .filter(s => s.gradeLevel === gradeLevel && s.room === room && s.studentName.trim())
+      .filter(s => s.gradeLevel === gradeLevel && (normalizeRoom(s.room) || s.room) === normSelectedRoom && s.studentName.trim())
       .forEach(s => {
         const key = s.studentName.trim().toLowerCase();
         if (!studentMap.has(key)) {
@@ -178,7 +181,7 @@ export default function StudentSubmissionView({
       if (!isNaN(numB)) return 1;
       return a.studentName.localeCompare(b.studentName, 'th');
     });
-  }, [gradeLevel, room]);
+  }, [gradeLevel, room, studentRoster]);
 
   const handleSelectStudentFromRoster = (studentId: string) => {
     setSelectedRosterStudentId(studentId);
@@ -194,18 +197,52 @@ export default function StudentSubmissionView({
     }
   };
 
-  // When teacher changes, filter subjects
-  const availableTeachers = teachers.length > 0 ? teachers : [];
+  // รายชื่อครูผู้สอนทั้งหมดในระบบ (ผสานกับชื่อครูที่มีอยู่ในรายการงานโดยไม่ซ้ำ)
+  const availableTeachers = React.useMemo(() => {
+    const map = new Map<string, Teacher>();
+    teachers.forEach(t => {
+      const name = (t.fullName || '').trim();
+      if (!name) return;
+      const key = normalizeTeacherName(name) || name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, t);
+      }
+    });
+    assignments.forEach((a, idx) => {
+      const name = (a.teacherName || '').trim();
+      if (!name) return;
+      const key = normalizeTeacherName(name) || name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, {
+          id: `T-ASSIGN-${idx}`,
+          fullName: name,
+          department: '',
+          username: '',
+          password: '',
+          createdAt: '',
+        });
+      }
+    });
+    return Array.from(map.values());
+  }, [teachers, assignments]);
   
+  const isSameTeacher = React.useCallback((a?: string, b?: string) => {
+    if (!b) return true;
+    const normA = normalizeTeacherName(a || '');
+    const normB = normalizeTeacherName(b || '');
+    if (!normA || !normB) return (a || '').trim() === (b || '').trim();
+    return normA === normB || normA.includes(normB) || normB.includes(normA);
+  }, []);
+
   // Available subjects for selected teacher, year, and semester
   const availableSubjects = React.useMemo(() => {
     const list = assignments.filter(a => {
-      const matchTeacher = !selectedTeacher || a.teacherName === selectedTeacher;
+      const matchTeacher = !selectedTeacher || isSameTeacher(a.teacherName, selectedTeacher);
       const matchYear = !a.academicYear || a.academicYear === academicYear;
       const matchSemester = !a.semester || a.semester === semester;
       return matchTeacher && matchYear && matchSemester;
     });
-    const effectiveList = list.length > 0 ? list : assignments.filter(a => !selectedTeacher || a.teacherName === selectedTeacher);
+    const effectiveList = list.length > 0 ? list : assignments.filter(a => !selectedTeacher || isSameTeacher(a.teacherName, selectedTeacher));
     const uniqueMap = new Map<string, { code: string; name: string }>();
     effectiveList.forEach(a => {
       const key = `${a.subjectCode}-${a.subjectName}`;
@@ -214,12 +251,12 @@ export default function StudentSubmissionView({
       }
     });
     return Array.from(uniqueMap.values());
-  }, [assignments, selectedTeacher, academicYear, semester]);
+  }, [assignments, selectedTeacher, academicYear, semester, isSameTeacher]);
 
   // Available assignments for selected subject, year, and semester
   const availableAssignments = React.useMemo(() => {
     const strictList = assignments.filter(a => {
-      const matchTeacher = !selectedTeacher || a.teacherName === selectedTeacher;
+      const matchTeacher = !selectedTeacher || isSameTeacher(a.teacherName, selectedTeacher);
       const matchSubject = !selectedSubject || a.subjectCode === selectedSubject;
       const matchYear = !a.academicYear || a.academicYear === academicYear;
       const matchSemester = !a.semester || a.semester === semester;
@@ -228,11 +265,11 @@ export default function StudentSubmissionView({
     if (strictList.length > 0) return strictList;
 
     return assignments.filter(a => {
-      const matchTeacher = !selectedTeacher || a.teacherName === selectedTeacher;
+      const matchTeacher = !selectedTeacher || isSameTeacher(a.teacherName, selectedTeacher);
       const matchSubject = !selectedSubject || a.subjectCode === selectedSubject;
       return matchTeacher && matchSubject;
     });
-  }, [assignments, selectedTeacher, selectedSubject, academicYear, semester]);
+  }, [assignments, selectedTeacher, selectedSubject, academicYear, semester, isSameTeacher]);
 
   const currentAssignment = assignments.find(a => a.id === selectedAssignmentId);
 
@@ -644,11 +681,16 @@ export default function StudentSubmissionView({
                       📋
                     </div>
                     <div>
-                      <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
+                      <h3 className="text-sm font-bold text-indigo-950 flex flex-wrap items-center gap-2">
                         <span>พบรายชื่อนักเรียนห้อง {gradeLevel}/{room} ในระบบ</span>
                         <span className="px-2 py-0.5 rounded-full text-xs font-extrabold bg-indigo-600 text-white shadow-2xs">
                           {availableRoomStudents.length} คน
                         </span>
+                        {availableRoomStudents.some(s => s.source === 'roster') && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-teal-100 text-teal-800 border border-teal-200">
+                            อ้างอิงจาก Sheet1
+                          </span>
+                        )}
                       </h3>
                       <p className="text-xs text-indigo-700/90">
                         ✨ คลิกเลือกชื่อของคุณได้ทันที ระบบจะใส่ชื่อ-นามสกุลและเลขที่ให้อัตโนมัติ
@@ -815,10 +857,15 @@ export default function StudentSubmissionView({
           <div className="grid grid-cols-1 md:grid-cols-12 gap-5">
             {/* เลือกครูผู้สอน */}
             <div className="md:col-span-6">
-              <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-1.5">
-                <span className="text-base">👩‍🏫</span>
-                <span>เลือกครูผู้สอน</span>
-                <span className="text-pink-500 font-bold">*</span>
+              <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <span className="text-base">👩‍🏫</span>
+                  <span>เลือกครูผู้สอน</span>
+                  <span className="text-pink-500 font-bold">*</span>
+                </span>
+                <span className="text-[11px] font-semibold text-purple-700 bg-purple-50 px-2 py-0.5 rounded-md border border-purple-200">
+                  {availableTeachers.length} ท่าน
+                </span>
               </label>
               <select
                 required
@@ -831,11 +878,14 @@ export default function StudentSubmissionView({
                 className="w-full px-4 py-3 rounded-xl border border-purple-200/70 bg-purple-50/20 focus:bg-white text-gray-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-300 focus:border-purple-400 transition-all shadow-xs cursor-pointer"
               >
                 <option value="">-- กรุณาเลือกครูผู้สอน --</option>
-                {availableTeachers.map((t) => (
-                  <option key={t.id} value={t.fullName}>
-                    {t.fullName} ({t.department.replace('กลุ่มสาระการเรียนรู้', '')})
-                  </option>
-                ))}
+                {availableTeachers.map((t) => {
+                  const shortDept = (t.department || '').replace('กลุ่มสาระการเรียนรู้', '').trim();
+                  return (
+                    <option key={t.id} value={t.fullName}>
+                      {t.fullName}{shortDept ? ` (${shortDept})` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 

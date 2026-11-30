@@ -65,6 +65,7 @@ interface Props {
   teachers: Teacher[];
   assignments: Assignment[];
   submissions: Submission[];
+  studentRoster?: StudentRosterItem[];
   sheetConfig: GoogleSheetConfig;
   onRefreshData: () => Promise<void>;
   onAssignmentsChange: () => void;
@@ -75,6 +76,7 @@ export default function TeacherPortalView({
   teachers,
   assignments,
   submissions,
+  studentRoster,
   sheetConfig,
   onRefreshData,
   onAssignmentsChange,
@@ -152,8 +154,16 @@ export default function TeacherPortalView({
   } | null>(null);
   const [isSyncingSheet, setIsSyncingSheet] = useState(false);
 
-  // Student Roster from Excel Uploads (Declared early for use in teacherAcademicYears computation)
-  const [rosterList, setRosterList] = useState<StudentRosterItem[]>(() => storageService.getStudentRoster());
+  // Student Roster from Sheet1 / Excel Uploads (Declared early for use in teacherAcademicYears computation)
+  const [rosterList, setRosterList] = useState<StudentRosterItem[]>(() =>
+    studentRoster && studentRoster.length > 0 ? studentRoster : storageService.getStudentRoster()
+  );
+
+  useEffect(() => {
+    if (studentRoster) {
+      setRosterList(studentRoster);
+    }
+  }, [studentRoster]);
 
   // รายการปีการศึกษาจริงที่ครูผู้สอนท่านนี้ใส่ไว้ในระบบ (จากใบงาน, การส่งงาน, รายวิชา, และบัญชีรายชื่อ)
   const teacherAcademicYears = useMemo(() => {
@@ -448,11 +458,16 @@ export default function TeacherPortalView({
   const [importTargetRoom, setImportTargetRoom] = useState<string>('1');
   const [importTargetYear, setImportTargetYear] = useState<string>(latestYear);
   const [importTargetSemester, setImportTargetSemester] = useState<string>(latestSemester);
-  const [importCreateSubmissions, setImportCreateSubmissions] = useState<boolean>(true);
+  const [importMethod, setImportMethod] = useState<'excel' | 'paste'>('excel');
+  const [importPasteText, setImportPasteText] = useState<string>('');
+  const [importReplaceRoom, setImportReplaceRoom] = useState<boolean>(true);
+  const [importCreateSubmissions, setImportCreateSubmissions] = useState<boolean>(false);
   const [importSelectedAssignmentId, setImportSelectedAssignmentId] = useState<string>('');
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [isSyncingRosterSheet1, setIsSyncingRosterSheet1] = useState<boolean>(false);
 
-  // Add Assignment form states & list filters
+  // Add Assignment form states & list filters (ครั้งละ 1 ชิ้นงาน)
+  const [isAddAssignmentFormOpen, setIsAddAssignmentFormOpen] = useState(false);
   const [subjectCode, setSubjectCode] = useState('');
   const [subjectName, setSubjectName] = useState('');
   const [assignYear, setAssignYear] = useState(latestYear || '2569');
@@ -460,16 +475,14 @@ export default function TeacherPortalView({
   const [assignListYearFilter, setAssignListYearFilter] = useState<string>('ALL');
   const [assignListSemFilter, setAssignListSemFilter] = useState<string>('ALL');
   const [assignListSubjFilter, setAssignListSubjFilter] = useState<string>('ALL');
-  const [assignmentItems, setAssignmentItems] = useState<AssignmentItem[]>([
-    { 
-      id: '1', 
-      title: 'ใบงานที่ 1: ', 
-      maxScore: 10,
-      workType: 'ใบงาน/แบบฝึกหัด',
-      sampleUrl: '',
-      rubricCriteria: '',
-    },
-  ]);
+  const [newAssignmentItem, setNewAssignmentItem] = useState<AssignmentItem>({
+    id: '1',
+    title: '',
+    maxScore: 10,
+    workType: 'ใบงาน/แบบฝึกหัด',
+    sampleUrl: '',
+    rubricCriteria: '',
+  });
 
   // Grading Filter states
   const [filterYear, setFilterYear] = useState<string>(latestYear);
@@ -807,7 +820,8 @@ export default function TeacherPortalView({
     alertService.close();
 
     if (res.success) {
-      await alertService.success('ลงทะเบียนสำเร็จ!', 'คุณสามารถเข้าสู่ระบบด้วย Username และ Password ที่สมัครได้ทันที');
+      onAssignmentsChange();
+      await alertService.success('ลงทะเบียนสำเร็จ!', res.message || 'คุณสามารถเข้าสู่ระบบด้วย Username และ Password ที่สมัครได้ทันที');
       setLoginUsername(regUsername.trim());
       setLoginPassword('');
       setAuthMode('login');
@@ -819,7 +833,7 @@ export default function TeacherPortalView({
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
-    const allTeachers = storageService.getTeachers();
+    const allTeachers = teachers.length > 0 ? teachers : storageService.getTeachers();
     const found = allTeachers.find(
       t => t.username.toLowerCase() === loginUsername.trim().toLowerCase() && t.password === loginPassword
     );
@@ -984,19 +998,40 @@ export default function TeacherPortalView({
     }
   };
 
+  const effectiveImportStudents = useMemo(() => {
+    if (importMethod === 'paste') {
+      if (!importPasteText.trim()) return [];
+      return storageService.parseStudentRosterFromText(importPasteText, {
+        gradeLevel: importTargetGrade,
+        room: importTargetRoom,
+        academicYear: importTargetYear,
+        semester: importTargetSemester,
+      });
+    }
+    return parsedRosterList;
+  }, [importMethod, importPasteText, parsedRosterList, importTargetGrade, importTargetRoom, importTargetYear, importTargetSemester]);
+
   const handleConfirmImportRoster = async () => {
-    if (parsedRosterList.length === 0) {
-      alertService.error('ไม่มีข้อมูลนักเรียน', 'โปรดเลือกไฟล์ Excel ที่มีข้อมูลนักเรียนก่อนกดยืนยัน');
+    if (effectiveImportStudents.length === 0) {
+      alertService.error(
+        'ไม่มีข้อมูลนักเรียน',
+        importMethod === 'paste'
+          ? 'โปรดวางรายชื่อนักเรียนอย่างน้อย 1 คนก่อนกดยืนยัน'
+          : 'โปรดเลือกไฟล์ Excel ที่มีข้อมูลนักเรียนก่อนกดยืนยัน'
+      );
       return;
     }
 
     try {
       setIsImporting(true);
-      alertService.loading('กำลังนำเข้ารายชื่อนักเรียน...', `ระบบกำลังบันทึกนักเรียน ${parsedRosterList.length} คน เข้าสู่ห้อง ${importTargetGrade}/${importTargetRoom}`);
+      alertService.loading(
+        'กำลังอัปโหลดรายชื่อนักเรียนขึ้น Sheet1...',
+        `ระบบกำลังบันทึกนักเรียน ${effectiveImportStudents.length} คน ห้อง ${importTargetGrade}/${importTargetRoom} ขึ้น Google Sheet (Sheet1)`
+      );
 
       const targetAssignment = assignments.find(a => a.id === importSelectedAssignmentId);
 
-      const normalizedStudents = parsedRosterList.map(s => ({
+      const normalizedStudents = effectiveImportStudents.map(s => ({
         studentNumber: s.studentNumber,
         studentName: s.studentName,
         gradeLevel: s.gradeLevel || importTargetGrade,
@@ -1009,11 +1044,11 @@ export default function TeacherPortalView({
         teacherName: activeTeacher?.fullName || 'ครูผู้สอน',
         targetAssignment,
         createSubmissions: importCreateSubmissions && !!targetAssignment,
+        replaceRoom: importReplaceRoom,
         config: sheetConfig,
       });
 
       setRosterList(storageService.getStudentRoster());
-      await onRefreshData();
       onSubmissionsChange();
       setIsImporting(false);
       alertService.close();
@@ -1023,7 +1058,8 @@ export default function TeacherPortalView({
         setExcelFile(null);
         setParsedRosterList([]);
         setExcelFileName('');
-        alertService.success('นำเข้ารายชื่อนักเรียนสำเร็จ! 🎉', res.message);
+        setImportPasteText('');
+        alertService.success('อัปโหลดรายชื่อขึ้น Sheet1 สำเร็จ! 🎉', res.message);
       } else {
         alertService.error('นำเข้าไม่สำเร็จ', res.message);
       }
@@ -1034,9 +1070,58 @@ export default function TeacherPortalView({
     }
   };
 
+  const handleSyncAllRosterToSheet1 = async () => {
+    if (rosterList.length === 0) {
+      alertService.info('ยังไม่มีรายชื่อนักเรียน', 'กรุณาอัปโหลดรายชื่อนักเรียนเป็นห้องก่อนส่งขึ้น Sheet1');
+      return;
+    }
+    try {
+      setIsSyncingRosterSheet1(true);
+      alertService.loading('กำลังอัปโหลดรายชื่อนักเรียนทั้งหมดขึ้น Sheet1...', `กำลังส่งข้อมูลนักเรียนทั้งหมด ${rosterList.length} คน ไปยัง Google Sheet (Sheet1)`);
+      const res = await storageService.uploadStudentRosterToSheet1(rosterList, sheetConfig, {
+        mode: 'replaceAll',
+        teacherName: activeTeacher?.fullName || 'ครูผู้สอน',
+      });
+      alertService.close();
+      if (res.success) {
+        setRosterList(res.roster);
+        onSubmissionsChange();
+        alertService.success('อัปโหลดขึ้น Sheet1 สำเร็จ! 🎉', res.message);
+      } else {
+        alertService.error('อัปโหลดไม่สำเร็จ', res.message);
+      }
+    } catch (err: any) {
+      alertService.close();
+      alertService.error('เกิดข้อผิดพลาด', err?.message || 'ไม่สามารถอัปโหลดขึ้น Sheet1 ได้');
+    } finally {
+      setIsSyncingRosterSheet1(false);
+    }
+  };
+
+  const handlePullRosterFromSheet1 = async () => {
+    try {
+      setIsSyncingRosterSheet1(true);
+      alertService.loading('กำลังดึงรายชื่อนักเรียนจาก Sheet1...', 'กำลังโหลดรายชื่อนักเรียนทุกห้องล่าสุดจาก Google Sheet (Sheet1)');
+      const res = await storageService.fetchStudentRosterFromSheet1(sheetConfig);
+      alertService.close();
+      if (res.success) {
+        setRosterList(res.roster);
+        onSubmissionsChange();
+        alertService.success('ดึงรายชื่อจาก Sheet1 สำเร็จ! 🎉', res.message);
+      } else {
+        alertService.info('ยังไม่พบข้อมูลใน Sheet1', res.message);
+      }
+    } catch (err: any) {
+      alertService.close();
+      alertService.error('เกิดข้อผิดพลาด', err?.message || 'ไม่สามารถดึงข้อมูลจาก Sheet1 ได้');
+    } finally {
+      setIsSyncingRosterSheet1(false);
+    }
+  };
+
   const handleDownloadRosterTemplate = () => {
-    storageService.downloadStudentRosterTemplate(importTargetGrade, importTargetRoom);
-    alertService.success('ดาวน์โหลดแม่แบบสำเร็จ', 'ไฟล์แม่แบบ Excel พร้อมตัวอย่างข้อมูลได้รับการดาวน์โหลดแล้ว');
+    storageService.downloadStudentRosterTemplate(importTargetGrade, importTargetRoom, importTargetYear, importTargetSemester);
+    alertService.success('ดาวน์โหลดแม่แบบสำเร็จ', 'ไฟล์แม่แบบ Excel พร้อมตัวอย่างข้อมูลสำหรับอัปโหลดขึ้น Sheet1 ได้รับการดาวน์โหลดแล้ว');
   };
 
   // -------------------------------------------------------------
@@ -1189,37 +1274,26 @@ export default function TeacherPortalView({
   };
 
   // -------------------------------------------------------------
-  // ASSIGNMENTS MANAGEMENT HANDLERS
+  // ASSIGNMENTS MANAGEMENT HANDLERS (เพิ่มครั้งละ 1 ชิ้นงาน)
   // -------------------------------------------------------------
-  const handleAddAssignmentItem = () => {
-    const nextNumber = assignmentItems.length + 1;
-    setAssignmentItems(prev => [
-      ...prev,
-      { 
-        id: String(Date.now()), 
-        title: `ใบงานที่ ${nextNumber}: `, 
-        maxScore: 10,
-        workType: 'ใบงาน/แบบฝึกหัด',
-        sampleUrl: '',
-        rubricCriteria: '',
-      },
-    ]);
-  };
-
-  const handleRemoveAssignmentItem = (index: number) => {
-    if (assignmentItems.length <= 1) {
-      alertService.info('ไม่สามารถลบได้', 'ต้องมีชิ้นงานอย่างน้อย 1 รายการ');
-      return;
-    }
-    setAssignmentItems(prev => prev.filter((_, i) => i !== index));
-  };
-
-  const handleItemChange = (index: number, field: keyof AssignmentItem, val: any) => {
-    setAssignmentItems(prev => {
-      const copy = [...prev];
-      copy[index] = { ...copy[index], [field]: val };
-      return copy;
+  const resetNewAssignmentItem = () => {
+    setNewAssignmentItem({
+      id: String(Date.now()),
+      title: '',
+      maxScore: 10,
+      workType: 'ใบงาน/แบบฝึกหัด',
+      sampleUrl: '',
+      rubricCriteria: '',
     });
+  };
+
+  const handleOpenAddAssignmentForm = () => {
+    resetNewAssignmentItem();
+    setIsAddAssignmentFormOpen(true);
+  };
+
+  const handleItemChange = (field: keyof AssignmentItem, val: any) => {
+    setNewAssignmentItem(prev => ({ ...prev, [field]: val }));
   };
 
   const handleSaveAssignments = async (e: React.FormEvent) => {
@@ -1229,43 +1303,36 @@ export default function TeacherPortalView({
       return;
     }
 
-    const invalidItem = assignmentItems.find(item => !item.title.trim() || item.maxScore <= 0);
-    if (invalidItem) {
+    if (!newAssignmentItem.title.trim() || Number(newAssignmentItem.maxScore) <= 0) {
       alertService.error('กรุณาระบุชื่องานและคะแนนเต็มให้ถูกต้อง', 'คะแนนเต็มต้องมากกว่า 0');
       return;
     }
 
-    alertService.loading('กำลังบันทึกงานใหม่...', 'กำลังบันทึกลงฐานข้อมูลและ Google Sheet');
-    const newAssignments: Assignment[] = assignmentItems.map(item => ({
+    alertService.loading('กำลังบันทึกชิ้นงานใหม่...', 'กำลังบันทึกลงฐานข้อมูลและ Google Sheet');
+    const newAssignment: Assignment = {
       id: `A-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       teacherName: activeTeacher?.fullName || 'ครูผู้สอน',
       subjectCode: subjectCode.trim(),
       subjectName: subjectName.trim(),
-      title: item.title.trim(),
-      maxScore: Number(item.maxScore),
-      workType: item.workType || 'ใบงาน/แบบฝึกหัด',
-      sampleUrl: item.sampleUrl?.trim() || undefined,
-      rubricCriteria: item.rubricCriteria?.trim() || undefined,
+      title: newAssignmentItem.title.trim(),
+      maxScore: Number(newAssignmentItem.maxScore),
+      workType: newAssignmentItem.workType || 'ใบงาน/แบบฝึกหัด',
+      sampleUrl: newAssignmentItem.sampleUrl?.trim() || undefined,
+      rubricCriteria: newAssignmentItem.rubricCriteria?.trim() || undefined,
       academicYear: assignYear,
       semester: assignSemester,
       createdAt: new Date().toLocaleString('th-TH'),
-    }));
+    };
 
-    await storageService.addAssignments(newAssignments, sheetConfig);
+    await storageService.addAssignments([newAssignment], sheetConfig);
     alertService.close();
-    await alertService.success('บันทึกข้อมูลงานสำเร็จ!', `เพิ่มงานจำนวน ${newAssignments.length} ชิ้นงาน (ปีการศึกษา ${assignYear} เทอม ${assignSemester}) เรียบร้อยแล้ว`);
+    await alertService.success(
+      'บันทึกชิ้นงานใหม่สำเร็จ!',
+      `เพิ่มงาน "${newAssignment.title}" (ปีการศึกษา ${assignYear} เทอม ${assignSemester}) เรียบร้อยแล้ว`
+    );
 
-    // Reset items
-    setAssignmentItems([
-      { 
-        id: '1', 
-        title: 'ใบงานที่ 1: ', 
-        maxScore: 10,
-        workType: 'ใบงาน/แบบฝึกหัด',
-        sampleUrl: '',
-        rubricCriteria: '',
-      }
-    ]);
+    resetNewAssignmentItem();
+    setIsAddAssignmentFormOpen(false);
     onAssignmentsChange();
   };
 
@@ -1584,13 +1651,12 @@ export default function TeacherPortalView({
       alertService.loading('กำลังลบข้อมูลทั้งห้อง...', `ระบบกำลังลบข้อมูลของห้อง ${targetGrade}/${targetRoom} จำนวน ${targets.length} รายการ`);
       const targetIds = targets.map(t => t.id);
       const res = await storageService.deleteMultipleSubmissions(targetIds, sheetConfig);
-      storageService.deleteRosterByRoom(targetGrade, targetRoom, targetYear, targetSemester);
+      await storageService.deleteRosterByRoom(targetGrade, targetRoom, targetYear, targetSemester, sheetConfig);
       setRosterList(storageService.getStudentRoster());
       setSelectedStudentManageIds(prev => prev.filter(id => !targetIds.includes(id)));
       setSelectedReportSubIds(prev => prev.filter(id => !targetIds.includes(id)));
       setSelectedRosterIds([]);
       onSubmissionsChange();
-      await onRefreshData();
       alertService.close();
 
       if (res.success) {
@@ -1691,10 +1757,11 @@ export default function TeacherPortalView({
     });
 
     if (result.isConfirmed) {
-      storageService.deleteMultipleStudentsFromRoster(idsToDelete);
+      await storageService.deleteMultipleStudentsFromRoster(idsToDelete, sheetConfig);
       setRosterList(storageService.getStudentRoster());
       setSelectedRosterIds([]);
-      await alertService.success('ลบรายชื่อสำเร็จ!', `ลบรายชื่อนักเรียน ${idsToDelete.length} คนออกจากบัญชีรายชื่อเรียบร้อยแล้ว`);
+      onSubmissionsChange();
+      await alertService.success('ลบรายชื่อสำเร็จ!', `ลบรายชื่อนักเรียน ${idsToDelete.length} คนออกจากบัญชีรายชื่อและ Sheet1 เรียบร้อยแล้ว`);
     }
   };
 
@@ -1720,10 +1787,11 @@ export default function TeacherPortalView({
     });
 
     if (result.isConfirmed) {
-      storageService.deleteStudentFromRoster(rosterItem.id);
+      await storageService.deleteStudentFromRoster(rosterItem.id, sheetConfig);
       setRosterList(storageService.getStudentRoster());
       setSelectedRosterIds(prev => prev.filter(id => id !== rosterItem.id));
-      alertService.success('ลบรายชื่อเรียบร้อย', `ลบ "${rosterItem.studentName}" ออกจากบัญชีรายชื่อแล้ว`);
+      onSubmissionsChange();
+      alertService.success('ลบรายชื่อเรียบร้อย', `ลบ "${rosterItem.studentName}" ออกจากบัญชีรายชื่อและ Sheet1 แล้ว`);
     }
   };
 
@@ -1760,9 +1828,10 @@ export default function TeacherPortalView({
     });
 
     if (formValues) {
-      storageService.updateStudentInRoster(rosterItem.id, formValues);
+      await storageService.updateStudentInRoster(rosterItem.id, formValues, sheetConfig);
       setRosterList(storageService.getStudentRoster());
-      alertService.success('แก้ไขข้อมูลสำเร็จ', `อัปเดตข้อมูลของ ${formValues.studentName} เรียบร้อยแล้ว`);
+      onSubmissionsChange();
+      alertService.success('แก้ไขข้อมูลสำเร็จ', `อัปเดตข้อมูลของ ${formValues.studentName} ในระบบและ Sheet1 เรียบร้อยแล้ว`);
     }
   };
 
@@ -4516,10 +4585,41 @@ export default function TeacherPortalView({
             onSubmit={handleLogin}
             className="bg-white/95 backdrop-blur-md rounded-3xl p-6 md:p-8 shadow-xl shadow-purple-100/30 border border-purple-100/70 space-y-5"
           >
-            <div className="border-b border-purple-100/70 pb-3 flex items-center gap-2">
-              <span className="text-xl">🔐</span>
-              <h2 className="text-lg font-bold text-gray-800">เข้าสู่ระบบครูผู้สอน</h2>
+            <div className="border-b border-purple-100/70 pb-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xl">🔐</span>
+                <h2 className="text-lg font-bold text-gray-800">เข้าสู่ระบบครูผู้สอน</h2>
+              </div>
+              <span className="text-[11px] font-bold text-purple-700 bg-purple-50 px-2.5 py-1 rounded-full border border-purple-200">
+                {teachers.length} ท่าน
+              </span>
             </div>
+
+            {teachers.length > 0 && (
+              <div>
+                <label className="block text-xs font-semibold text-purple-800 mb-1.5 flex items-center gap-1.5">
+                  <span>👩‍🏫</span>
+                  <span>เลือกชื่อครูผู้สอน (ช่วยเติม Username อัตโนมัติ)</span>
+                </label>
+                <select
+                  value={teachers.find(t => t.username.toLowerCase() === loginUsername.trim().toLowerCase())?.id || ''}
+                  onChange={(e) => {
+                    const chosen = teachers.find(t => t.id === e.target.value);
+                    if (chosen) {
+                      setLoginUsername(chosen.username);
+                    }
+                  }}
+                  className="w-full px-4 py-2.5 rounded-xl border border-purple-200 bg-purple-50/40 focus:bg-white text-gray-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-300 cursor-pointer"
+                >
+                  <option value="">-- เลือกชื่อครูในระบบ หรือพิมพ์ Username ด้านล่าง --</option>
+                  {teachers.map(t => (
+                    <option key={t.id} value={t.id}>
+                      {t.fullName} ({t.username})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-semibold text-gray-700 mb-1.5 flex items-center gap-1.5">
@@ -4594,7 +4694,7 @@ export default function TeacherPortalView({
                 required
                 value={regFullName}
                 onChange={(e) => setRegFullName(e.target.value)}
-                placeholder="เช่น ครูชมัยพร ถิ่นสำราญ"
+                placeholder="เช่น ครูชมัยพร ถินสำราญ"
                 className="w-full px-4 py-3 rounded-xl border border-purple-200/80 bg-purple-50/20 focus:bg-white text-gray-800 text-sm focus:outline-none focus:ring-2 focus:ring-purple-300 focus:border-purple-400 shadow-xs"
               />
             </div>
@@ -7425,7 +7525,7 @@ export default function TeacherPortalView({
                   <span>เคลียร์ข้อมูลตัวอย่าง</span>
                 </button>
 
-                {/* Upload Student Roster Button */}
+                {/* Upload Student Roster Button (to Sheet1) */}
                 <button
                   type="button"
                   onClick={() => {
@@ -7436,10 +7536,33 @@ export default function TeacherPortalView({
                     setIsExcelImportOpen(true);
                   }}
                   className="px-4 py-2 bg-gradient-to-r from-emerald-600 via-teal-600 to-green-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-bold shadow-md shadow-emerald-200 transition-all flex items-center gap-1.5 cursor-pointer hover:scale-[1.02]"
-                  title="อัปโหลดไฟล์ Excel (.xlsx / .xls / .csv) รายชื่อนักเรียนเพื่อนำเข้าข้อมูลสู่ห้องเรียน"
+                  title="อัปโหลดรายชื่อนักเรียนเป็นห้องขึ้น Google Sheet (Sheet1) เพื่อให้ทุกระบบใช้งานร่วมกัน"
                 >
                   <FileSpreadsheet size={15} />
-                  <span>📥 อัปโหลดรายชื่อนักเรียน (Excel)</span>
+                  <span>📥 อัปโหลดรายชื่อเป็นห้องขึ้น Sheet1</span>
+                </button>
+
+                {/* Sync Roster to/from Sheet1 Buttons */}
+                <button
+                  type="button"
+                  disabled={isSyncingRosterSheet1 || rosterList.length === 0}
+                  onClick={handleSyncAllRosterToSheet1}
+                  className="px-3.5 py-2 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-300 rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                  title="อัปโหลดรายชื่อนักเรียนทั้งหมดที่มีในเครื่องขึ้น Sheet1 ทันที"
+                >
+                  <Upload size={13} />
+                  <span>ซิงค์ขึ้น Sheet1 ({rosterList.length})</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isSyncingRosterSheet1}
+                  onClick={handlePullRosterFromSheet1}
+                  className="px-3.5 py-2 bg-white hover:bg-teal-50 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                  title="ดึงรายชื่อนักเรียนทุกห้องจาก Sheet1"
+                >
+                  <RefreshCw size={13} className={isSyncingRosterSheet1 ? 'animate-spin' : ''} />
+                  <span>ดึงจาก Sheet1</span>
                 </button>
 
                 {/* Delete Entire Classroom Button */}
@@ -8198,462 +8321,507 @@ export default function TeacherPortalView({
 
       {/* SUB-VIEW 4: จัดการงาน / เพิ่มงาน (ASSIGNMENTS MANAGEMENT) */}
       {teacherTab === 'assignments' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          {/* Form: เพิ่มงาน */}
-          <div className="lg:col-span-5">
+        <div className="space-y-6">
+          {/* Action Bar + ปุ่มเพิ่มชิ้นงานใหม่ */}
+          <div className="bg-white/95 backdrop-blur-md rounded-3xl p-5 md:p-6 shadow-xl border border-white/60 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h3 className="text-base md:text-lg font-bold text-gray-900 flex items-center gap-2">
+                <span>📋</span>
+                <span>จัดการใบงาน / ชิ้นงาน ({assignments.filter(a => matchesTeacher(a.teacherName, activeTeacher.fullName)).length} ชิ้นงาน)</span>
+              </h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                กดปุ่ม "เพิ่มชิ้นงานใหม่" เพื่อกรอกข้อมูลเพิ่มทีละ 1 ชิ้นงาน หรือจัดการรายวิชาและใบงานที่มีอยู่ด้านล่าง
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleSyncSheetNow}
+                disabled={isSyncingSheet}
+                className="px-3.5 py-2.5 text-xs font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl flex items-center gap-1.5 cursor-pointer transition-colors"
+                title="ดึงปีการศึกษา ภาคเรียน และรายวิชาล่าสุดจาก Google Sheet"
+              >
+                <RefreshCw size={14} className={isSyncingSheet ? 'animate-spin' : ''} />
+                <span>ดึงจาก Sheet</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsManageSubjectsOpen(true)}
+                className="px-3.5 py-2.5 text-xs font-bold text-amber-900 hover:text-black bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <span>⚙️ จัดการรายวิชา</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (isAddAssignmentFormOpen) {
+                    setIsAddAssignmentFormOpen(false);
+                  } else {
+                    handleOpenAddAssignmentForm();
+                  }
+                }}
+                className={`px-5 py-2.5 rounded-xl text-xs font-bold shadow-md flex items-center gap-1.5 cursor-pointer transition-all ${
+                  isAddAssignmentFormOpen
+                    ? 'bg-gray-100 hover:bg-gray-200 text-gray-700 shadow-none border border-gray-300'
+                    : 'bg-gradient-to-r from-violet-600 via-indigo-600 to-purple-600 hover:from-violet-700 hover:via-indigo-700 hover:to-purple-700 text-white shadow-purple-200/80'
+                }`}
+              >
+                {isAddAssignmentFormOpen ? (
+                  <>
+                    <X size={15} />
+                    <span>ปิดแบบฟอร์ม</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus size={16} />
+                    <span>เพิ่มชิ้นงานใหม่</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Form: เพิ่มชิ้นงานใหม่ (แสดงเมื่อกดปุ่ม "เพิ่มชิ้นงานใหม่" • กรอกครั้งละ 1 ชิ้นงาน) */}
+          {isAddAssignmentFormOpen && (
             <form
               onSubmit={handleSaveAssignments}
-              className="bg-white/95 backdrop-blur-md rounded-3xl p-6 md:p-7 shadow-xl border border-white/60 space-y-6"
+              className="bg-white/95 backdrop-blur-md rounded-3xl p-6 md:p-7 shadow-xl border-2 border-indigo-200/90 space-y-5"
             >
               <div className="border-b border-gray-100 pb-3 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Plus className="text-indigo-600" size={20} />
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-2xl bg-gradient-to-tr from-violet-600 to-indigo-600 text-white flex items-center justify-center shadow-sm">
+                    <Plus size={18} />
+                  </div>
                   <div>
-                    <h3 className="text-base font-bold text-gray-900">เพิ่มใบงานใหม่</h3>
-                    <p className="text-xs text-gray-500">กำหนดปีการศึกษา ภาคเรียน วิชา และเกณฑ์ให้คะแนน</p>
+                    <h3 className="text-base font-bold text-gray-900">เพิ่มชิ้นงานใหม่ (ครั้งละ 1 ชิ้นงาน)</h3>
+                    <p className="text-xs text-gray-500">กำหนดปีการศึกษา ภาคเรียน รายวิชา รายละเอียดชิ้นงาน และเกณฑ์ให้คะแนน</p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={handleSyncSheetNow}
-                  disabled={isSyncingSheet}
-                  className="px-2.5 py-1.5 text-[11px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl flex items-center gap-1 cursor-pointer transition-colors"
-                  title="ดึงปีการศึกษา ภาคเรียน และรายวิชาล่าสุดจาก Google Sheet"
+                  onClick={() => setIsAddAssignmentFormOpen(false)}
+                  className="p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+                  title="ปิดฟอร์มเพิ่มชิ้นงาน"
                 >
-                  <RefreshCw size={12} className={isSyncingSheet ? 'animate-spin' : ''} />
-                  <span>ดึงจาก Sheet</span>
+                  <X size={18} />
                 </button>
               </div>
 
-              {/* ปีการศึกษา และ ภาคเรียน (เลือกจากที่มีใน Sheet หรือพิมพ์ใส่เองได้) */}
-              <div className="p-3.5 bg-indigo-50/60 rounded-2xl border border-indigo-200/80 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
-                    <span>📅</span>
-                    <span>ปีการศึกษา และ ภาคเรียน (เลือกที่มีใน Sheet หรือพิมพ์เพิ่มเอง)</span>
-                  </span>
-                </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                {/* ฝั่งซ้าย: ปีการศึกษา ภาคเรียน และรายวิชา */}
+                <div className="space-y-4">
+                  {/* ปีการศึกษา และ ภาคเรียน */}
+                  <div className="p-4 bg-indigo-50/60 rounded-2xl border border-indigo-200/80 space-y-3">
+                    <span className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
+                      <span>📅</span>
+                      <span>ปีการศึกษา และ ภาคเรียน (เลือกที่มีใน Sheet หรือพิมพ์เพิ่มเอง)</span>
+                    </span>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-gray-700">
-                      ปีการศึกษา <span className="text-red-500">*</span>
-                    </label>
-                    <select
-                      value={sheetAcademicYears.includes(assignYear) ? assignYear : '__CUSTOM__'}
-                      onChange={(e) => {
-                        if (e.target.value !== '__CUSTOM__') {
-                          setAssignYear(e.target.value);
-                        }
-                      }}
-                      className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    >
-                      {sheetAcademicYears.map((y) => (
-                        <option key={y} value={y}>
-                          ปีการศึกษา {y}{sheetDataYearSet.has(y) ? ' (มีใน Sheet ✓)' : ''}
-                        </option>
-                      ))}
-                      <option value="__CUSTOM__">✏️ พิมพ์ปีการศึกษาเอง...</option>
-                    </select>
-                    <input
-                      type="text"
-                      required
-                      value={assignYear}
-                      onChange={(e) => setAssignYear(e.target.value)}
-                      placeholder="พิมพ์ปีการศึกษา เช่น 2569, 2570"
-                      className="w-full px-3 py-1.5 bg-white border border-indigo-200/90 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    />
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-gray-700">
-                      ภาคเรียน <span className="text-red-500">*</span>
-                    </label>
-                    <select
-                      value={sheetSemesters.includes(assignSemester) ? assignSemester : '__CUSTOM__'}
-                      onChange={(e) => {
-                        if (e.target.value !== '__CUSTOM__') {
-                          setAssignSemester(e.target.value);
-                        }
-                      }}
-                      className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    >
-                      {sheetSemesters.map((s) => (
-                        <option key={s} value={s}>
-                          ภาคเรียนที่ {s}
-                        </option>
-                      ))}
-                      <option value="__CUSTOM__">✏️ พิมพ์ภาคเรียนเอง...</option>
-                    </select>
-                    <input
-                      type="text"
-                      required
-                      value={assignSemester}
-                      onChange={(e) => setAssignSemester(e.target.value)}
-                      placeholder="พิมพ์ภาคเรียน เช่น 1, 2, ฤดูร้อน"
-                      className="w-full px-3 py-1.5 bg-white border border-indigo-200/90 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* ตัวเลือกรายวิชา (เลือก เพิ่ม แก้ไข ลบวิชา) */}
-              <div className="p-3.5 bg-amber-50/80 rounded-2xl border border-amber-200/90 space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
-                    <span>📚</span>
-                    <span>เลือกรายวิชาที่สอน</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setIsManageSubjectsOpen(true)}
-                    className="text-[11px] font-bold text-amber-900 hover:text-black bg-amber-200/90 hover:bg-yellow-300 px-2.5 py-1 rounded-xl transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
-                  >
-                    <span>⚙️ จัดการวิชา (เพิ่ม/แก้/ลบ)</span>
-                  </button>
-                </div>
-
-                <select
-                  value={selectedSubjectSelect}
-                  onChange={(e) => handleSelectSubjectChange(e.target.value)}
-                  className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-400 shadow-xs"
-                >
-                  <option value="">-- เลือกจากรายวิชาที่มีอยู่ ({subjects.length} วิชา) --</option>
-                  {subjects.map((s) => (
-                    <option key={s.id || s.code} value={s.code}>
-                      {s.code} - {s.name}{s.academicYear ? ` (ปี ${s.academicYear} เทอม ${s.semester || '1'})` : ''}
-                    </option>
-                  ))}
-                  <option value="__MANAGE__">➕ จัดการรายวิชา (เพิ่ม/แก้ไข/ลบ)...</option>
-                </select>
-              </div>
-
-              {/* รหัสวิชา และ ชื่อวิชา */}
-              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-                <div className="sm:col-span-5">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    รหัสวิชา <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={subjectCode}
-                    onChange={(e) => {
-                      setSubjectCode(e.target.value);
-                      setSelectedSubjectSelect('');
-                    }}
-                    placeholder="เช่น ว21103"
-                    className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
-                </div>
-
-                <div className="sm:col-span-7">
-                  <label className="block text-xs font-semibold text-gray-700 mb-1">
-                    ชื่อวิชา <span className="text-red-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={subjectName}
-                    onChange={(e) => {
-                      setSubjectName(e.target.value);
-                      setSelectedSubjectSelect('');
-                    }}
-                    placeholder="เช่น วิทยาการคำนวณ 1"
-                    className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
-                </div>
-              </div>
-
-              {/* รายการชิ้นงาน (Dynamic Items) */}
-              <div className="space-y-3 pt-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-bold text-gray-800">
-                    รายการชิ้นงานและคะแนนเต็ม
-                  </label>
-                  <button
-                    type="button"
-                    onClick={handleAddAssignmentItem}
-                    className="text-xs text-indigo-600 font-bold hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus size={14} /> เพิ่มชิ้นงานอีก
-                  </button>
-                </div>
-
-                {assignmentItems.map((item, index) => (
-                  <div 
-                    key={item.id} 
-                    className="p-4 bg-purple-50/30 rounded-2xl border border-purple-200/80 space-y-3"
-                  >
-                    <div className="flex items-center justify-between text-xs font-semibold text-purple-900">
-                      <span className="flex items-center gap-1.5 font-bold">
-                        <span>📌 ชิ้นงานที่ {index + 1}</span>
-                      </span>
-                      {assignmentItems.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAssignmentItem(index)}
-                          className="text-rose-500 hover:text-rose-700 cursor-pointer text-xs flex items-center gap-1 font-medium"
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-gray-700">
+                          ปีการศึกษา <span className="text-red-500">*</span>
+                        </label>
+                        <select
+                          value={sheetAcademicYears.includes(assignYear) ? assignYear : '__CUSTOM__'}
+                          onChange={(e) => {
+                            if (e.target.value !== '__CUSTOM__') {
+                              setAssignYear(e.target.value);
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
                         >
-                          <Trash2 size={13} />
-                          <span>ลบรายการนี้</span>
-                        </button>
-                      )}
+                          {sheetAcademicYears.map((y) => (
+                            <option key={y} value={y}>
+                              ปีการศึกษา {y}{sheetDataYearSet.has(y) ? ' (มีใน Sheet ✓)' : ''}
+                            </option>
+                          ))}
+                          <option value="__CUSTOM__">✏️ พิมพ์ปีการศึกษาเอง...</option>
+                        </select>
+                        <input
+                          type="text"
+                          required
+                          value={assignYear}
+                          onChange={(e) => setAssignYear(e.target.value)}
+                          placeholder="พิมพ์ปีการศึกษา เช่น 2569, 2570"
+                          className="w-full px-3 py-1.5 bg-white border border-indigo-200/90 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-gray-700">
+                          ภาคเรียน <span className="text-red-500">*</span>
+                        </label>
+                        <select
+                          value={sheetSemesters.includes(assignSemester) ? assignSemester : '__CUSTOM__'}
+                          onChange={(e) => {
+                            if (e.target.value !== '__CUSTOM__') {
+                              setAssignSemester(e.target.value);
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        >
+                          {sheetSemesters.map((s) => (
+                            <option key={s} value={s}>
+                              ภาคเรียนที่ {s}
+                            </option>
+                          ))}
+                          <option value="__CUSTOM__">✏️ พิมพ์ภาคเรียนเอง...</option>
+                        </select>
+                        <input
+                          type="text"
+                          required
+                          value={assignSemester}
+                          onChange={(e) => setAssignSemester(e.target.value)}
+                          placeholder="พิมพ์ภาคเรียน เช่น 1, 2, ฤดูร้อน"
+                          className="w-full px-3 py-1.5 bg-white border border-indigo-200/90 rounded-xl text-xs font-semibold text-indigo-950 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* ตัวเลือกรายวิชา */}
+                  <div className="p-4 bg-amber-50/80 rounded-2xl border border-amber-200/90 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-bold text-amber-950 flex items-center gap-1.5">
+                        <span>📚</span>
+                        <span>เลือกรายวิชาที่สอน</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setIsManageSubjectsOpen(true)}
+                        className="text-[11px] font-bold text-amber-900 hover:text-black bg-amber-200/90 hover:bg-yellow-300 px-2.5 py-1 rounded-xl transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
+                      >
+                        <span>⚙️ จัดการวิชา (เพิ่ม/แก้/ลบ)</span>
+                      </button>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
-                      <div className="sm:col-span-8">
-                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                          ชื่องาน / ใบงาน <span className="text-pink-500">*</span>
+                    <select
+                      value={selectedSubjectSelect}
+                      onChange={(e) => handleSelectSubjectChange(e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-bold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-amber-400 shadow-xs"
+                    >
+                      <option value="">-- เลือกจากรายวิชาที่มีอยู่ ({subjects.length} วิชา) --</option>
+                      {subjects.map((s) => (
+                        <option key={s.id || s.code} value={s.code}>
+                          {s.code} - {s.name}{s.academicYear ? ` (ปี ${s.academicYear} เทอม ${s.semester || '1'})` : ''}
+                        </option>
+                      ))}
+                      <option value="__MANAGE__">➕ จัดการรายวิชา (เพิ่ม/แก้ไข/ลบ)...</option>
+                    </select>
+
+                    {/* รหัสวิชา และ ชื่อวิชา */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-1">
+                      <div className="sm:col-span-5">
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                          รหัสวิชา <span className="text-red-500">*</span>
                         </label>
                         <input
                           type="text"
                           required
-                          value={item.title}
-                          onChange={(e) => handleItemChange(index, 'title', e.target.value)}
-                          placeholder="ชื่องาน เช่น ใบงานที่ 1: การเขียนผังงาน Flowchart"
-                          className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300"
+                          value={subjectCode}
+                          onChange={(e) => {
+                            setSubjectCode(e.target.value);
+                            setSelectedSubjectSelect('');
+                          }}
+                          placeholder="เช่น ว21103"
+                          className="w-full px-3 py-2 bg-white border border-amber-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                         />
                       </div>
-                      <div className="sm:col-span-4">
-                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                          คะแนนเต็ม <span className="text-pink-500">*</span>
+
+                      <div className="sm:col-span-7">
+                        <label className="block text-xs font-semibold text-gray-700 mb-1">
+                          ชื่อวิชา <span className="text-red-500">*</span>
                         </label>
                         <input
-                          type="number"
-                          min="1"
+                          type="text"
                           required
-                          value={item.maxScore}
-                          onChange={(e) => handleItemChange(index, 'maxScore', Number(e.target.value))}
-                          placeholder="10"
-                          className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-center font-bold text-violet-950 focus:outline-none focus:ring-2 focus:ring-purple-300"
+                          value={subjectName}
+                          onChange={(e) => {
+                            setSubjectName(e.target.value);
+                            setSelectedSubjectSelect('');
+                          }}
+                          placeholder="เช่น วิทยาการคำนวณ 1"
+                          className="w-full px-3 py-2 bg-white border border-amber-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-amber-400"
                         />
                       </div>
                     </div>
+                  </div>
+                </div>
 
-                    {/* ชนิดของงาน */}
-                    <div>
-                      <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center gap-1">
-                        <span>🏷️</span>
-                        <span>ชนิดของงาน (สำหรับประเมินเกณฑ์ด้วย AI)</span>
-                      </label>
-                      <select
-                        value={item.workType || 'ใบงาน/แบบฝึกหัด'}
-                        onChange={(e) => handleItemChange(index, 'workType', e.target.value)}
-                        className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 font-medium cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
-                      >
-                        {WORK_TYPES.map(wt => (
-                          <option key={wt.value} value={wt.value}>
-                            {wt.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                {/* ฝั่งขวา: รายละเอียดชิ้นงาน (ครั้งละ 1 ชิ้นงาน) */}
+                <div className="p-4 bg-purple-50/40 rounded-2xl border border-purple-200/80 space-y-3.5">
+                  <div className="flex items-center justify-between text-xs font-bold text-purple-900">
+                    <span className="flex items-center gap-1.5">
+                      <span>📌 รายละเอียดชิ้นงาน</span>
+                    </span>
+                    <span className="text-[11px] font-semibold text-indigo-700 bg-white px-2.5 py-0.5 rounded-full border border-purple-200">
+                      เพิ่มครั้งละ 1 ชิ้นงาน
+                    </span>
+                  </div>
 
-                    {/* ช่องส่งตัวอย่างใบงาน */}
-                    <div>
-                      <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center justify-between">
-                        <span className="flex items-center gap-1">
-                          <span>📎</span>
-                          <span>ช่องส่งตัวอย่างใบงาน / ใบความรู้ / เกณฑ์ของคุณครู</span>
-                        </span>
-                        <span className="text-[10px] text-gray-400">Google Drive, Docs, Canva, PDF</span>
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+                    <div className="sm:col-span-8">
+                      <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        ชื่องาน / ใบงาน <span className="text-pink-500">*</span>
                       </label>
-                      <div className="relative">
-                        <input
-                          type="url"
-                          value={item.sampleUrl || ''}
-                          onChange={(e) => handleItemChange(index, 'sampleUrl', e.target.value)}
-                          placeholder="https://drive.google.com/... หรือ ลิงก์ตัวอย่างใบงาน"
-                          className="w-full pl-3 pr-16 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300"
-                        />
-                        {item.sampleUrl && (
-                          <a
-                            href={item.sampleUrl.startsWith('http') ? item.sampleUrl : `https://${item.sampleUrl}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-0.5 bg-violet-100 hover:bg-violet-200 text-violet-700 rounded-md text-[10px] font-bold flex items-center gap-1"
-                          >
-                            <ExternalLink size={10} />
-                            <span>เปิดดู</span>
-                          </a>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* เกณฑ์การให้คะแนนด้วย AI */}
-                    <div>
-                      <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center justify-between">
-                        <span className="flex items-center gap-1">
-                          <span>🎯</span>
-                          <span>เกณฑ์การให้คะแนนด้วย AI (ระบุเกณฑ์ของใบงานนี้ได้ตามต้องการ)</span>
-                        </span>
-                        <span className="text-[10px] text-indigo-600 font-medium">AI จะให้คะแนนตามเกณฑ์นี้</span>
-                      </label>
-                      <textarea
-                        rows={2}
-                        value={item.rubricCriteria || ''}
-                        onChange={(e) => handleItemChange(index, 'rubricCriteria', e.target.value)}
-                        placeholder="เช่น ความถูกต้องของเนื้อหา 5 คะแนน, ความคิดสร้างสรรค์ 3 คะแนน, ความเรียบร้อยและส่งตรงเวลา 2 คะแนน"
+                      <input
+                        type="text"
+                        required
+                        value={newAssignmentItem.title}
+                        onChange={(e) => handleItemChange('title', e.target.value)}
+                        placeholder="เช่น ใบงานที่ 1: การเขียนผังงาน Flowchart"
                         className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300"
                       />
                     </div>
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        คะแนนเต็ม <span className="text-pink-500">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        value={newAssignmentItem.maxScore}
+                        onChange={(e) => handleItemChange('maxScore', Number(e.target.value))}
+                        placeholder="10"
+                        className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-center font-bold text-violet-950 focus:outline-none focus:ring-2 focus:ring-purple-300"
+                      />
+                    </div>
                   </div>
-                ))}
-              </div>
 
-              {/* ปุ่มบันทึกข้อมูล */}
-              <button
-                type="submit"
-                className="w-full py-3.5 bg-gradient-to-r from-violet-600 via-indigo-600 to-purple-600 hover:from-violet-700 hover:via-indigo-700 hover:to-purple-700 text-white font-bold rounded-2xl shadow-lg shadow-purple-200/80 flex items-center justify-center gap-2 cursor-pointer transition-all"
-              >
-                <Save size={18} />
-                <span>บันทึกข้อมูลงาน ✨</span>
-              </button>
-            </form>
-          </div>
+                  {/* ชนิดของงาน */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center gap-1">
+                      <span>🏷️</span>
+                      <span>ชนิดของงาน (สำหรับประเมินเกณฑ์ด้วย AI)</span>
+                    </label>
+                    <select
+                      value={newAssignmentItem.workType || 'ใบงาน/แบบฝึกหัด'}
+                      onChange={(e) => handleItemChange('workType', e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 font-medium cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+                    >
+                      {WORK_TYPES.map(wt => (
+                        <option key={wt.value} value={wt.value}>
+                          {wt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-          {/* Table: รายการงานที่สร้างไว้ */}
-          <div className="lg:col-span-7">
-            <div className="bg-white/95 backdrop-blur-md rounded-3xl p-6 shadow-xl border border-white/60 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-gray-100 pb-3 gap-3">
-                <div>
-                  <h3 className="text-base font-bold text-gray-900 flex items-center gap-1.5">
-                    <span>📋</span>
-                    <span>งานทั้งหมดที่คุณครูสร้างไว้ ({assignments.filter(a => matchesTeacher(a.teacherName, activeTeacher.fullName)).length} ชิ้นงาน)</span>
-                  </h3>
-                  <p className="text-xs text-gray-500">กรองตามปีการศึกษา ภาคเรียน หรือรายวิชาที่มีใน Sheet ได้ทันที</p>
+                  {/* ช่องส่งตัวอย่างใบงาน */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center justify-between">
+                      <span className="flex items-center gap-1">
+                        <span>📎</span>
+                        <span>ช่องส่งตัวอย่างใบงาน / ใบความรู้ / เกณฑ์ของคุณครู</span>
+                      </span>
+                      <span className="text-[10px] text-gray-400">Google Drive, Docs, Canva, PDF</span>
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="url"
+                        value={newAssignmentItem.sampleUrl || ''}
+                        onChange={(e) => handleItemChange('sampleUrl', e.target.value)}
+                        placeholder="https://drive.google.com/... หรือ ลิงก์ตัวอย่างใบงาน"
+                        className="w-full pl-3 pr-16 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300"
+                      />
+                      {newAssignmentItem.sampleUrl && (
+                        <a
+                          href={newAssignmentItem.sampleUrl.startsWith('http') ? newAssignmentItem.sampleUrl : `https://${newAssignmentItem.sampleUrl}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 px-2 py-0.5 bg-violet-100 hover:bg-violet-200 text-violet-700 rounded-md text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <ExternalLink size={10} />
+                          <span>เปิดดู</span>
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* เกณฑ์การให้คะแนนด้วย AI */}
+                  <div>
+                    <label className="block text-[11px] font-semibold text-gray-700 mb-1 flex items-center justify-between">
+                      <span className="flex items-center gap-1">
+                        <span>🎯</span>
+                        <span>เกณฑ์การให้คะแนนด้วย AI (ระบุเกณฑ์ของใบงานนี้ได้ตามต้องการ)</span>
+                      </span>
+                      <span className="text-[10px] text-indigo-600 font-medium">AI จะให้คะแนนตามเกณฑ์นี้</span>
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={newAssignmentItem.rubricCriteria || ''}
+                      onChange={(e) => handleItemChange('rubricCriteria', e.target.value)}
+                      placeholder="เช่น ความถูกต้องของเนื้อหา 5 คะแนน, ความคิดสร้างสรรค์ 3 คะแนน, ความเรียบร้อยและส่งตรงเวลา 2 คะแนน"
+                      className="w-full px-3 py-2 bg-white border border-purple-200/80 rounded-xl text-xs text-gray-800 focus:outline-none focus:ring-2 focus:ring-purple-300"
+                    />
+                  </div>
                 </div>
               </div>
 
-              {/* Filter assignments by Sheet Academic Year, Semester & Subject */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 bg-purple-50/40 rounded-2xl border border-purple-100">
-                <select
-                  value={assignListYearFilter}
-                  onChange={(e) => setAssignListYearFilter(e.target.value)}
-                  className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+              {/* ปุ่มยกเลิก & บันทึกชิ้นงาน */}
+              <div className="flex items-center justify-end gap-3 pt-2 border-t border-gray-100">
+                <button
+                  type="button"
+                  onClick={() => setIsAddAssignmentFormOpen(false)}
+                  className="px-5 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 font-bold text-xs rounded-xl cursor-pointer transition-colors"
                 >
-                  <option value="ALL">-- ปีการศึกษาทั้งหมดใน Sheet --</option>
-                  {sheetAcademicYears.map((y) => (
-                    <option key={y} value={y}>
-                      ปีการศึกษา {y}{sheetDataYearSet.has(y) ? ' ✓' : ''}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={assignListSemFilter}
-                  onChange={(e) => setAssignListSemFilter(e.target.value)}
-                  className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+                  ยกเลิก
+                </button>
+                <button
+                  type="submit"
+                  className="px-6 py-2.5 bg-gradient-to-r from-violet-600 via-indigo-600 to-purple-600 hover:from-violet-700 hover:via-indigo-700 hover:to-purple-700 text-white font-bold text-xs rounded-xl shadow-lg shadow-purple-200/80 flex items-center justify-center gap-2 cursor-pointer transition-all"
                 >
-                  <option value="ALL">-- ทุกภาคเรียน --</option>
-                  {sheetSemesters.map((s) => (
-                    <option key={s} value={s}>
-                      ภาคเรียนที่ {s}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={assignListSubjFilter}
-                  onChange={(e) => setAssignListSubjFilter(e.target.value)}
-                  className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
-                >
-                  <option value="ALL">-- ทุกรายวิชา ({teacherSubjects.length}) --</option>
-                  {teacherSubjects.map(([code, label]) => (
-                    <option key={code} value={code}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
+                  <Save size={16} />
+                  <span>บันทึกชิ้นงานใหม่ ✨</span>
+                </button>
               </div>
+            </form>
+          )}
 
-              <div className="space-y-3">
-                {assignments
-                  .filter(a => {
-                    const matchT = matchesTeacher(a.teacherName, activeTeacher.fullName);
-                    const matchY = assignListYearFilter === 'ALL' || (a.academicYear || '') === assignListYearFilter;
-                    const matchS = assignListSemFilter === 'ALL' || (a.semester || '') === assignListSemFilter;
-                    const matchSub = assignListSubjFilter === 'ALL' || a.subjectCode === assignListSubjFilter;
-                    return matchT && matchY && matchS && matchSub;
-                  })
-                  .map((a) => (
-                    <div
-                      key={a.id}
-                      className="p-4 bg-purple-50/20 hover:bg-purple-50/50 rounded-2xl border border-purple-100/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors shadow-2xs"
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200">
-                            {a.subjectCode}
-                          </span>
-                          <span className="text-xs font-semibold text-gray-600">
-                            {a.subjectName}
-                          </span>
-                          {a.academicYear && (
-                            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
-                              ปี {a.academicYear} เทอม {a.semester || '1'}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-sm font-bold text-gray-800">
-                          {a.title}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-500">
-                          <span className="px-2 py-0.5 rounded-md bg-purple-100/60 text-purple-900 font-medium">
-                            🏷️ {a.workType || 'ใบงาน/แบบฝึกหัด'}
-                          </span>
-                          {a.sampleUrl && (
-                            <a
-                              href={a.sampleUrl.startsWith('http') ? a.sampleUrl : `https://${a.sampleUrl}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-violet-700 hover:underline font-semibold"
-                            >
-                              <ExternalLink size={11} />
-                              <span>ดูตัวอย่างใบงาน</span>
-                            </a>
-                          )}
-                          <span className="text-gray-300">•</span>
-                          <span className="text-gray-400">สร้างเมื่อ: {a.createdAt}</span>
-                        </div>
-                      </div>
+          {/* Table: รายการงานที่สร้างไว้ */}
+          <div className="bg-white/95 backdrop-blur-md rounded-3xl p-6 shadow-xl border border-white/60 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-gray-100 pb-3 gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 flex items-center gap-1.5">
+                  <span>📚</span>
+                  <span>งานทั้งหมดที่คุณครูสร้างไว้ ({assignments.filter(a => matchesTeacher(a.teacherName, activeTeacher.fullName)).length} ชิ้นงาน)</span>
+                </h3>
+                <p className="text-xs text-gray-500">กรองตามปีการศึกษา ภาคเรียน หรือรายวิชาที่มีใน Sheet ได้ทันที</p>
+              </div>
+            </div>
 
-                      <div className="flex items-center gap-2 self-end sm:self-center">
-                        <div className="text-right">
-                          <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-xl shadow-2xs">
-                            เต็ม {a.maxScore} คะแนน
-                          </span>
-                        </div>
-                        <button
-                          onClick={() => handleOpenEditAssignment(a)}
-                          className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:text-black bg-amber-100/90 hover:bg-yellow-200 border border-amber-300 rounded-xl transition-all cursor-pointer shadow-2xs"
-                          title="แก้ไขชื่อวิชาและใบงาน"
-                        >
-                          <Edit3 size={13} />
-                          <span>แก้ไข</span>
-                        </button>
-                        <button
-                          onClick={() => handleDeleteAssignment(a.id, a.title)}
-                          className="p-1.5 text-gray-400 hover:text-rose-600 rounded-xl hover:bg-rose-50 transition-colors cursor-pointer"
-                          title="ลบงาน"
-                        >
-                          <Trash2 size={16} />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+            {/* Filter assignments by Sheet Academic Year, Semester & Subject */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 p-3 bg-purple-50/40 rounded-2xl border border-purple-100">
+              <select
+                value={assignListYearFilter}
+                onChange={(e) => setAssignListYearFilter(e.target.value)}
+                className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+              >
+                <option value="ALL">-- ปีการศึกษาทั้งหมดใน Sheet --</option>
+                {sheetAcademicYears.map((y) => (
+                  <option key={y} value={y}>
+                    ปีการศึกษา {y}{sheetDataYearSet.has(y) ? ' ✓' : ''}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={assignListSemFilter}
+                onChange={(e) => setAssignListSemFilter(e.target.value)}
+                className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+              >
+                <option value="ALL">-- ทุกภาคเรียน --</option>
+                {sheetSemesters.map((s) => (
+                  <option key={s} value={s}>
+                    ภาคเรียนที่ {s}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={assignListSubjFilter}
+                onChange={(e) => setAssignListSubjFilter(e.target.value)}
+                className="px-2.5 py-2 bg-white border border-purple-200 rounded-xl text-xs font-semibold text-gray-800 cursor-pointer focus:outline-none focus:ring-2 focus:ring-purple-300"
+              >
+                <option value="ALL">-- ทุกรายวิชา ({teacherSubjects.length}) --</option>
+                {teacherSubjects.map(([code, label]) => (
+                  <option key={code} value={code}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </div>
 
-                {assignments.filter(a => {
+            <div className="space-y-3">
+              {assignments
+                .filter(a => {
                   const matchT = matchesTeacher(a.teacherName, activeTeacher.fullName);
                   const matchY = assignListYearFilter === 'ALL' || (a.academicYear || '') === assignListYearFilter;
                   const matchS = assignListSemFilter === 'ALL' || (a.semester || '') === assignListSemFilter;
                   const matchSub = assignListSubjFilter === 'ALL' || a.subjectCode === assignListSubjFilter;
                   return matchT && matchY && matchS && matchSub;
-                }).length === 0 && (
-                  <div className="text-center py-10 text-gray-400 text-xs">
-                    ยังไม่มีใบงานตามเงื่อนไขที่เลือก กรุณากรอกแบบฟอร์มด้านซ้ายเพื่อเพิ่มงาน หรือกด "ดึงจาก Sheet"
+                })
+                .map((a) => (
+                  <div
+                    key={a.id}
+                    className="p-4 bg-purple-50/20 hover:bg-purple-50/50 rounded-2xl border border-purple-100/90 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors shadow-2xs"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-violet-100 text-violet-800 border border-violet-200">
+                          {a.subjectCode}
+                        </span>
+                        <span className="text-xs font-semibold text-gray-600">
+                          {a.subjectName}
+                        </span>
+                        {a.academicYear && (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                            ปี {a.academicYear} เทอม {a.semester || '1'}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-sm font-bold text-gray-800">
+                        {a.title}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-gray-500">
+                        <span className="px-2 py-0.5 rounded-md bg-purple-100/60 text-purple-900 font-medium">
+                          🏷️ {a.workType || 'ใบงาน/แบบฝึกหัด'}
+                        </span>
+                        {a.sampleUrl && (
+                          <a
+                            href={a.sampleUrl.startsWith('http') ? a.sampleUrl : `https://${a.sampleUrl}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-violet-700 hover:underline font-semibold"
+                          >
+                            <ExternalLink size={11} />
+                            <span>ดูตัวอย่างใบงาน</span>
+                          </a>
+                        )}
+                        <span className="text-gray-300">•</span>
+                        <span className="text-gray-400">สร้างเมื่อ: {a.createdAt}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 self-end sm:self-center">
+                      <div className="text-right">
+                        <span className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-xl shadow-2xs">
+                          เต็ม {a.maxScore} คะแนน
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => handleOpenEditAssignment(a)}
+                        className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-amber-900 hover:text-black bg-amber-100/90 hover:bg-yellow-200 border border-amber-300 rounded-xl transition-all cursor-pointer shadow-2xs"
+                        title="แก้ไขชื่อวิชาและใบงาน"
+                      >
+                        <Edit3 size={13} />
+                        <span>แก้ไข</span>
+                      </button>
+                      <button
+                        onClick={() => handleDeleteAssignment(a.id, a.title)}
+                        className="p-1.5 text-gray-400 hover:text-rose-600 rounded-xl hover:bg-rose-50 transition-colors cursor-pointer"
+                        title="ลบงาน"
+                      >
+                        <Trash2 size={16} />
+                      </button>
+                    </div>
                   </div>
-                )}
-              </div>
+                ))}
+
+              {assignments.filter(a => {
+                const matchT = matchesTeacher(a.teacherName, activeTeacher.fullName);
+                const matchY = assignListYearFilter === 'ALL' || (a.academicYear || '') === assignListYearFilter;
+                const matchS = assignListSemFilter === 'ALL' || (a.semester || '') === assignListSemFilter;
+                const matchSub = assignListSubjFilter === 'ALL' || a.subjectCode === assignListSubjFilter;
+                return matchT && matchY && matchS && matchSub;
+              }).length === 0 && (
+                <div className="text-center py-10 text-gray-400 text-xs">
+                  ยังไม่มีใบงานตามเงื่อนไขที่เลือก กรุณากดปุ่ม "เพิ่มชิ้นงานใหม่" ด้านบน หรือกด "ดึงจาก Sheet"
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -9584,14 +9752,14 @@ export default function TeacherPortalView({
                   📥
                 </div>
                 <div>
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 mb-1">
-                    <span>โรงเรียนท่าบ่อ • สพม.หนองคาย</span>
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-teal-600 text-white mb-1 shadow-2xs">
+                    <span>☁️ บันทึกจัดเก็บที่ Sheet1 • ใช้ร่วมกันทุกระบบ</span>
                   </div>
                   <h3 className="text-lg md:text-xl font-bold text-gray-900">
-                    อัปโหลดรายชื่อนักเรียนด้วยไฟล์ Excel (.xlsx / .xls / .csv)
+                    อัปโหลดรายชื่อนักเรียนเป็นห้องขึ้น Sheet1
                   </h3>
                   <p className="text-xs text-gray-500">
-                    นำเข้ารายชื่อนักเรียนทั้งห้องเพื่อบันทึกประวัติ หรือสร้างรายการตรวจงานให้อัตโนมัติ
+                    รายชื่อนักเรียนที่อัปโหลดจะเก็บไว้ใน <b>Sheet1</b> ของ Google Sheet และนำไปแสดงให้เลือกอัตโนมัติในหน้าส่งงาน หน้าตรวจสอบสถานะ และหน้าตรวจงานครู
                   </p>
                 </div>
               </div>
@@ -9602,6 +9770,7 @@ export default function TeacherPortalView({
                   setParsedRosterList([]);
                   setExcelFile(null);
                   setExcelFileName('');
+                  setImportPasteText('');
                 }}
                 className="w-8 h-8 rounded-full bg-gray-100 hover:bg-gray-200 text-gray-600 flex items-center justify-center text-sm font-bold cursor-pointer transition-colors"
               >
@@ -9609,84 +9778,125 @@ export default function TeacherPortalView({
               </button>
             </div>
 
-            {/* Step 1: Download Template */}
-            <div className="bg-gradient-to-r from-emerald-50/70 via-teal-50/60 to-green-50/70 p-4 rounded-2xl border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-              <div className="space-y-1">
-                <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
-                  <FileSpreadsheet size={15} className="text-emerald-700" />
-                  <span>ขั้นตอนที่ 1: เตรียมไฟล์ตามแม่แบบมาตรฐาน (แนะนำ)</span>
-                </div>
-                <p className="text-[11px] text-emerald-800">
-                  คอลัมน์มาตรฐาน: <b>เลขที่</b>, <b>ชื่อ-นามสกุล</b>, <b>ระดับชั้น</b>, <b>ห้อง</b>, <b>ปีการศึกษา</b>, <b>ภาคเรียน</b>
-                </p>
-              </div>
-
+            {/* Method Toggle: Excel / CSV vs Paste List */}
+            <div className="flex flex-wrap bg-emerald-100/60 p-1 rounded-xl gap-1 border border-emerald-200/80 w-fit">
               <button
                 type="button"
-                onClick={handleDownloadRosterTemplate}
-                className="px-4 py-2 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap self-start sm:self-auto hover:scale-102"
+                onClick={() => setImportMethod('excel')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
+                  importMethod === 'excel' ? 'bg-white text-emerald-800 shadow-xs' : 'text-emerald-900/70 hover:text-emerald-950'
+                }`}
               >
-                <Download size={14} className="text-emerald-600" />
-                <span>ดาวน์โหลดแม่แบบ Excel (.xlsx)</span>
+                <FileSpreadsheet size={13} />
+                <span>อัปโหลดไฟล์ Excel / CSV</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportMethod('paste')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all ${
+                  importMethod === 'paste' ? 'bg-white text-emerald-800 shadow-xs' : 'text-emerald-900/70 hover:text-emerald-950'
+                }`}
+              >
+                <FileText size={13} />
+                <span>วางรายชื่อทั้งห้อง (คัดลอกมาวาง)</span>
               </button>
             </div>
 
-            {/* Step 2: Upload Zone */}
-            <div className="space-y-2">
-              <label className="block text-xs font-bold text-gray-800">
-                ขั้นตอนที่ 2: เลือกไฟล์ Excel รายชื่อนักเรียน (.xlsx, .xls, .csv)
-              </label>
-              
-              <div className="relative border-2 border-dashed border-emerald-300 hover:border-emerald-500 rounded-2xl p-6 text-center transition-all bg-emerald-50/20 hover:bg-emerald-50/40">
-                <input
-                  type="file"
-                  accept=".xlsx, .xls, .csv"
-                  onChange={handleExcelFileSelect}
-                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                />
-                <div className="flex flex-col items-center justify-center gap-2 pointer-events-none">
-                  <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-2xl">
-                    <FileUp size={24} />
-                  </div>
-                  <div>
-                    <span className="text-xs font-bold text-emerald-900">
-                      คลิกเพื่อเลือกไฟล์ หรือ ลากไฟล์ Excel มาวางที่นี่
-                    </span>
-                    <p className="text-[11px] text-gray-500 mt-0.5">
-                      รองรับไฟล์ .xlsx, .xls, .csv
+            {importMethod === 'excel' ? (
+              <>
+                {/* Step 1: Download Template */}
+                <div className="bg-gradient-to-r from-emerald-50/70 via-teal-50/60 to-green-50/70 p-4 rounded-2xl border border-emerald-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
+                  <div className="space-y-1">
+                    <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                      <FileSpreadsheet size={15} className="text-emerald-700" />
+                      <span>ขั้นตอนที่ 1: เตรียมไฟล์ตามแม่แบบมาตรฐาน (แนะนำ)</span>
+                    </div>
+                    <p className="text-[11px] text-emerald-800">
+                      คอลัมน์มาตรฐาน: <b>เลขที่</b>, <b>ชื่อ-นามสกุล</b>, <b>ระดับชั้น</b>, <b>ห้อง</b>, <b>ปีการศึกษา</b>, <b>ภาคเรียน</b> (หากไม่มีคอลัมน์ชั้น/ห้อง ระบบจะใช้ห้องที่เลือกด้านล่างให้)
                     </p>
                   </div>
-                </div>
-              </div>
 
-              {/* Selected File Status */}
-              {excelFileName && (
-                <div className="p-3 bg-white rounded-xl border border-emerald-200 flex items-center justify-between shadow-2xs">
-                  <div className="flex items-center gap-2">
-                    <FileSpreadsheet size={16} className="text-emerald-600" />
-                    <div>
-                      <span className="text-xs font-bold text-gray-800">{excelFileName}</span>
-                      {parsedRosterList.length > 0 && (
-                        <span className="text-xs text-emerald-700 font-semibold ml-2">
-                          (ตรวจพบนักเรียน {parsedRosterList.length} คน ✅)
+                  <button
+                    type="button"
+                    onClick={handleDownloadRosterTemplate}
+                    className="px-4 py-2 bg-white hover:bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap self-start sm:self-auto hover:scale-102"
+                  >
+                    <Download size={14} className="text-emerald-600" />
+                    <span>ดาวน์โหลดแม่แบบ Excel (.xlsx)</span>
+                  </button>
+                </div>
+
+                {/* Step 2: Upload Zone */}
+                <div className="space-y-2">
+                  <label className="block text-xs font-bold text-gray-800">
+                    ขั้นตอนที่ 2: เลือกไฟล์ Excel รายชื่อนักเรียน (.xlsx, .xls, .csv)
+                  </label>
+                  
+                  <div className="relative border-2 border-dashed border-emerald-300 hover:border-emerald-500 rounded-2xl p-6 text-center transition-all bg-emerald-50/20 hover:bg-emerald-50/40">
+                    <input
+                      type="file"
+                      accept=".xlsx, .xls, .csv"
+                      onChange={handleExcelFileSelect}
+                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    />
+                    <div className="flex flex-col items-center justify-center gap-2 pointer-events-none">
+                      <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center text-2xl">
+                        <FileUp size={24} />
+                      </div>
+                      <div>
+                        <span className="text-xs font-bold text-emerald-900">
+                          คลิกเพื่อเลือกไฟล์ หรือ ลากไฟล์ Excel มาวางที่นี่
+                        </span>
+                        <p className="text-[11px] text-gray-500 mt-0.5">
+                          รองรับไฟล์ .xlsx, .xls, .csv
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Selected File Status */}
+                  {excelFileName && (
+                    <div className="p-3 bg-white rounded-xl border border-emerald-200 flex items-center justify-between shadow-2xs">
+                      <div className="flex items-center gap-2">
+                        <FileSpreadsheet size={16} className="text-emerald-600" />
+                        <div>
+                          <span className="text-xs font-bold text-gray-800">{excelFileName}</span>
+                          {parsedRosterList.length > 0 && (
+                            <span className="text-xs text-emerald-700 font-semibold ml-2">
+                              (ตรวจพบนักเรียน {parsedRosterList.length} คน ✅)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {isParsingExcel && (
+                        <span className="text-xs text-violet-600 font-bold animate-pulse">
+                          กำลังอ่านไฟล์...
                         </span>
                       )}
                     </div>
-                  </div>
-                  {isParsingExcel && (
-                    <span className="text-xs text-violet-600 font-bold animate-pulse">
-                      กำลังอ่านไฟล์...
-                    </span>
                   )}
                 </div>
-              )}
-            </div>
+              </>
+            ) : (
+              <div className="space-y-2">
+                <label className="block text-xs font-bold text-gray-800">
+                  วางรายชื่อนักเรียนห้อง <span className="text-emerald-700">{importTargetGrade}/{importTargetRoom}</span> (บรรทัดละ 1 คน เช่น <code>1. ด.ช. ภูริพัฒน์ วงศ์สว่าง</code> หรือคัดลอกจาก Excel มาวางได้เลย)
+                </label>
+                <textarea
+                  rows={6}
+                  value={importPasteText}
+                  onChange={(e) => setImportPasteText(e.target.value)}
+                  placeholder={'ตัวอย่าง:\n1. ด.ช. ภูริพัฒน์ วงศ์สว่าง\n2. ด.ช. กิตติศักดิ์ เจริญพร\n3. ด.ญ. กัญญารัตน์ มณีฉาย\n4. ด.ญ. ณัฐธิดา สุขเกษม'}
+                  className="w-full p-3.5 rounded-2xl border-2 border-emerald-200 bg-emerald-50/20 focus:bg-white text-xs text-gray-900 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+                />
+              </div>
+            )}
 
             {/* Step 3: Target Options */}
             <div className="p-4 bg-gray-50/80 rounded-2xl border border-gray-200 space-y-4">
               <div className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                 <span>⚙️</span>
-                <span>ขั้นตอนที่ 3: ระบุข้อมูลห้องเรียนและปลายทางที่ต้องการนำเข้า</span>
+                <span>ขั้นตอนที่ 3: ระบุห้องเรียนและรูปแบบการจัดเก็บบน Sheet1</span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -9755,8 +9965,20 @@ export default function TeacherPortalView({
                 </div>
               </div>
 
-              {/* Option to create submissions for assignment */}
-              <div className="pt-2 border-t border-gray-200 space-y-2">
+              {/* Replace room in Sheet1 option */}
+              <div className="pt-2 border-t border-gray-200 space-y-2.5">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={importReplaceRoom}
+                    onChange={(e) => setImportReplaceRoom(e.target.checked)}
+                    className="w-4 h-4 text-teal-600 rounded border-gray-300 focus:ring-teal-400 cursor-pointer"
+                  />
+                  <span className="text-xs font-bold text-teal-900">
+                    แทนที่รายชื่อเดิมของห้อง {importTargetGrade}/{importTargetRoom} ใน Sheet1 (ไม่กระทบห้องอื่น)
+                  </span>
+                </label>
+
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
@@ -9765,7 +9987,7 @@ export default function TeacherPortalView({
                     className="w-4 h-4 text-emerald-600 rounded border-gray-300 focus:ring-emerald-400 cursor-pointer"
                   />
                   <span className="text-xs font-bold text-gray-800">
-                    สร้างรายการรอตรวจงานสำหรับใบงานที่เลือกทันที (เหมาะสำหรับเตรียมตรวจงานห้องนี้)
+                    สร้างรายการรอตรวจงานสำหรับใบงานที่เลือกทันที (ไม่บังคับ)
                   </span>
                 </label>
 
@@ -9794,15 +10016,15 @@ export default function TeacherPortalView({
             </div>
 
             {/* Step 4: Preview Table */}
-            {parsedRosterList.length > 0 && (
+            {effectiveImportStudents.length > 0 && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
                     <span>📋</span>
-                    <span>ตัวอย่างรายชื่อนักเรียนที่ตรวจพบ ({parsedRosterList.length} คน)</span>
+                    <span>ตัวอย่างรายชื่อนักเรียนที่ตรวจพบ ({effectiveImportStudents.length} คน)</span>
                   </label>
                   <span className="text-[11px] text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                    ปลายทาง: {importTargetGrade}/{importTargetRoom} (ปี {importTargetYear}/{importTargetSemester})
+                    ปลายทาง: Sheet1 • {importTargetGrade}/{importTargetRoom} (ปี {importTargetYear}/{importTargetSemester})
                   </span>
                 </div>
 
@@ -9817,7 +10039,7 @@ export default function TeacherPortalView({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {parsedRosterList.map((st, idx) => (
+                      {effectiveImportStudents.map((st, idx) => (
                         <tr key={idx} className="hover:bg-emerald-50/30 transition-colors">
                           <td className="py-2 px-3 text-center font-bold text-emerald-800">
                             {st.studentNumber || idx + 1}
@@ -9848,6 +10070,7 @@ export default function TeacherPortalView({
                   setParsedRosterList([]);
                   setExcelFile(null);
                   setExcelFileName('');
+                  setImportPasteText('');
                 }}
                 className="px-5 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               >
@@ -9856,10 +10079,10 @@ export default function TeacherPortalView({
 
               <button
                 type="button"
-                disabled={parsedRosterList.length === 0 || isImporting}
+                disabled={effectiveImportStudents.length === 0 || isImporting}
                 onClick={handleConfirmImportRoster}
                 className={`px-6 py-2.5 rounded-xl text-xs font-bold shadow-md transition-all flex items-center gap-2 cursor-pointer ${
-                  parsedRosterList.length === 0 || isImporting
+                  effectiveImportStudents.length === 0 || isImporting
                     ? 'bg-gray-300 text-gray-500 cursor-not-allowed shadow-none'
                     : 'bg-gradient-to-r from-emerald-600 via-teal-600 to-green-600 hover:from-emerald-700 hover:to-teal-700 text-white shadow-emerald-200 hover:scale-102'
                 }`}
@@ -9867,8 +10090,8 @@ export default function TeacherPortalView({
                 <Save size={15} />
                 <span>
                   {isImporting
-                    ? 'กำลังนำเข้าข้อมูล...'
-                    : `🚀 ยืนยันการนำเข้ารายชื่อ (${parsedRosterList.length} คน) ✨`}
+                    ? 'กำลังอัปโหลดขึ้น Sheet1...'
+                    : `☁️ ยืนยันอัปโหลดขึ้น Sheet1 (${effectiveImportStudents.length} คน) ✨`}
                 </span>
               </button>
             </div>

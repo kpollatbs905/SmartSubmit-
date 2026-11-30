@@ -23,11 +23,24 @@ export const GOOGLE_APPS_SCRIPT_CODE = `/**
  */
 
 const SHEET_NAMES = {
+  SHEET1: 'Sheet1',
   SUBMISSIONS: 'Submissions',
   TEACHERS: 'Teachers',
   ASSIGNMENTS: 'Assignments',
   SUBJECTS: 'Subjects',
 };
+
+const STUDENT_ROSTER_HEADERS = [
+  'ID',
+  'ระดับชั้น',
+  'ห้อง',
+  'เลขที่',
+  'ชื่อ-นามสกุล',
+  'ปีการศึกษา',
+  'ภาคเรียน',
+  'วันที่อัปเดต',
+  'ผู้นำเข้า'
+];
 
 // ตรวจสอบและเติมหัวตารางที่ยังขาดอยู่ (เพื่อรองรับชีตเดิมที่มีอยู่แล้ว)
 function ensureHeaders(sheet, requiredHeaders) {
@@ -60,9 +73,162 @@ function getHeaderMap(sheet) {
   return map;
 }
 
+// ปรับรูปแบบห้องให้เป็นเลขห้องมาตรฐาน เช่น "ม.1/2" หรือ "02" -> "2"
+function normalizeRoomValue(val) {
+  if (val === undefined || val === null) return '';
+  var s = String(val).trim();
+  if (!s) return '';
+  if (s.indexOf('/') !== -1) {
+    var parts = s.split('/');
+    s = parts[parts.length - 1].trim();
+  }
+  var digits = s.replace(/[^0-9]/g, '');
+  if (!digits) return s;
+  var parsed = parseInt(digits, 10);
+  return isNaN(parsed) ? s : String(parsed);
+}
+
+// ปรับรูปแบบระดับชั้นมาตรฐาน เช่น "1" หรือ "ม. 1/2" -> "ม.1"
+function normalizeGradeValue(val) {
+  if (!val) return '';
+  var s = String(val).trim();
+  if (/ม\.?\s*1|m\.?\s*1|^1$|^1\//i.test(s)) return 'ม.1';
+  if (/ม\.?\s*2|m\.?\s*2|^2$|^2\//i.test(s)) return 'ม.2';
+  if (/ม\.?\s*3|m\.?\s*3|^3$|^3\//i.test(s)) return 'ม.3';
+  if (/ม\.?\s*4|m\.?\s*4|^4$|^4\//i.test(s)) return 'ม.4';
+  if (/ม\.?\s*5|m\.?\s*5|^5$|^5\//i.test(s)) return 'ม.5';
+  if (/ม\.?\s*6|m\.?\s*6|^6$|^6\//i.test(s)) return 'ม.6';
+  return s;
+}
+
+// ค้นหาหรือสร้าง Sheet1 (ชีตแรกสำหรับเก็บรายชื่อนักเรียนเป็นห้อง เพื่อนำไปใช้ในทุกระบบ)
+function getOrCreateSheet1(ss) {
+  var sheet1 = ss.getSheetByName(SHEET_NAMES.SHEET1) || ss.getSheetByName('ชีต1');
+  if (!sheet1) {
+    sheet1 = ss.insertSheet(SHEET_NAMES.SHEET1, 0);
+    sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length).setValues([STUDENT_ROSTER_HEADERS]);
+    sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length)
+      .setBackground('#0F766E')
+      .setFontColor('#FFFFFF')
+      .setFontWeight('bold')
+      .setHorizontalAlignment('center');
+    sheet1.setFrozenRows(1);
+  } else if (sheet1.getLastRow() === 0) {
+    sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length).setValues([STUDENT_ROSTER_HEADERS]);
+    sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length)
+      .setBackground('#0F766E')
+      .setFontColor('#FFFFFF')
+      .setFontWeight('bold')
+      .setHorizontalAlignment('center');
+    sheet1.setFrozenRows(1);
+  }
+  return sheet1;
+}
+
+// อ่านรายชื่อนักเรียนเป็นห้องจาก Sheet1 แบบยืดหยุ่น
+function readStudentRosterFromSheet1(ss) {
+  var sheet1 = ss.getSheetByName(SHEET_NAMES.SHEET1) || ss.getSheetByName('ชีต1');
+  if (!sheet1) return [];
+  var rows = sheet1.getDataRange().getValues();
+  if (rows.length <= 1) return [];
+
+  var firstRow = rows[0].map(function(c) { return String(c || '').trim(); });
+  var findColIdx = function(regex) {
+    for (var c = 0; c < firstRow.length; c++) {
+      if (regex.test(firstRow[c])) return c;
+    }
+    return -1;
+  };
+
+  var idIdx = findColIdx(/^(id|รหัส|รหัสนักเรียน)$/i);
+  var gradeIdx = findColIdx(/ระดับชั้น|ชั้น|grade|class|level/i);
+  var roomIdx = findColIdx(/ห้องเรียน|ห้อง|room/i);
+  var numIdx = findColIdx(/เลขที่|no|number|ลำดับ/i);
+  var nameIdx = findColIdx(/ชื่อ.*นามสกุล|ชื่อ.*สกุล|ชื่อนักเรียน|fullname|name|ชื่อ/i);
+  var yearIdx = findColIdx(/ปีการศึกษา|ปี|year/i);
+  var semIdx = findColIdx(/ภาคเรียน|เทอม|semester|term/i);
+  var dateIdx = findColIdx(/วันที่|updated|imported/i);
+  var byIdx = findColIdx(/ผู้นำเข้า|ผู้บันทึก|ครู|importedby/i);
+
+  if (nameIdx === -1) return [];
+
+  var result = [];
+  for (var i = 1; i < rows.length; i++) {
+    var row = rows[i];
+    if (row.join('').trim() === '') continue;
+    var studentName = String(row[nameIdx] || '').trim();
+    if (!studentName) continue;
+
+    var rawGrade = gradeIdx !== -1 ? row[gradeIdx] : '';
+    var rawRoom = roomIdx !== -1 ? row[roomIdx] : '';
+    var gradeLevel = normalizeGradeValue(rawGrade) || normalizeGradeValue(rawRoom) || 'ม.1';
+    var room = normalizeRoomValue(rawRoom) || '1';
+
+    result.push({
+      'ID': (idIdx !== -1 && String(row[idIdx] || '').trim()) ? String(row[idIdx]).trim() : ('ROSTER-S1-' + (i + 1)),
+      'ระดับชั้น': gradeLevel,
+      'ห้อง': room,
+      'เลขที่': (numIdx !== -1 && String(row[numIdx] || '').trim()) ? String(row[numIdx]).trim() : String(i),
+      'ชื่อ-นามสกุล': studentName,
+      'ปีการศึกษา': (yearIdx !== -1 && String(row[yearIdx] || '').trim()) ? String(row[yearIdx]).trim() : '2569',
+      'ภาคเรียน': (semIdx !== -1 && String(row[semIdx] || '').trim()) ? String(row[semIdx]).trim() : '2',
+      'วันที่อัปเดต': (dateIdx !== -1 && String(row[dateIdx] || '').trim()) ? String(row[dateIdx]).trim() : '',
+      'ผู้นำเข้า': (byIdx !== -1 && String(row[byIdx] || '').trim()) ? String(row[byIdx]).trim() : ''
+    });
+  }
+  return result;
+}
+
+// เขียนรายชื่อนักเรียนทั้งหมดลง Sheet1 เรียงตาม ชั้น -> ห้อง -> เลขที่
+function writeStudentRosterToSheet1(sheet1, rosterList) {
+  if (!sheet1) return;
+  var sorted = (rosterList || []).slice().sort(function(a, b) {
+    var gA = String(a.gradeLevel || a['ระดับชั้น'] || '');
+    var gB = String(b.gradeLevel || b['ระดับชั้น'] || '');
+    if (gA !== gB) return gA.localeCompare(gB);
+    var rA = parseInt(normalizeRoomValue(a.room || a['ห้อง']), 10) || 0;
+    var rB = parseInt(normalizeRoomValue(b.room || b['ห้อง']), 10) || 0;
+    if (rA !== rB) return rA - rB;
+    var nA = parseInt(String(a.studentNumber || a['เลขที่'] || '0'), 10) || 0;
+    var nB = parseInt(String(b.studentNumber || b['เลขที่'] || '0'), 10) || 0;
+    if (nA !== nB) return nA - nB;
+    return String(a.studentName || a['ชื่อ-นามสกุล'] || '').localeCompare(String(b.studentName || b['ชื่อ-นามสกุล'] || ''));
+  });
+
+  sheet1.clearContents();
+  sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length).setValues([STUDENT_ROSTER_HEADERS]);
+  sheet1.getRange(1, 1, 1, STUDENT_ROSTER_HEADERS.length)
+    .setBackground('#0F766E')
+    .setFontColor('#FFFFFF')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('center');
+  sheet1.setFrozenRows(1);
+
+  if (sorted.length > 0) {
+    var nowStr = new Date().toLocaleString('th-TH');
+    var rows = sorted.map(function(s, idx) {
+      return [
+        String(s.id || s['ID'] || ('ROSTER-' + (idx + 1))).trim(),
+        normalizeGradeValue(s.gradeLevel || s['ระดับชั้น']) || 'ม.1',
+        normalizeRoomValue(s.room || s['ห้อง']) || '1',
+        String(s.studentNumber || s['เลขที่'] || (idx + 1)).trim(),
+        String(s.studentName || s['ชื่อ-นามสกุล'] || '').trim(),
+        String(s.academicYear || s['ปีการศึกษา'] || '2569').trim(),
+        String(s.semester || s['ภาคเรียน'] || '2').trim(),
+        String(s.importedAt || s['วันที่อัปเดต'] || nowStr).trim(),
+        String(s.importedBy || s['ผู้นำเข้า'] || 'ผู้ดูแลระบบ/ครูผู้สอน').trim()
+      ];
+    });
+    sheet1.getRange(2, 1, rows.length, STUDENT_ROSTER_HEADERS.length).setValues(rows);
+  }
+}
+
 // เริ่มต้นสร้างชีตอัตโนมัติหากยังไม่มี
 function initSheets() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 0. ชีต Sheet1 (ฐานข้อมูลรายชื่อนักเรียนเป็นห้อง สำหรับอ้างอิงในทุกระบบ)
+  getOrCreateSheet1(ss);
 
   // 1. ชีต Submissions (การส่งงาน)
   const subHeaders = [
@@ -116,7 +282,7 @@ function initSheets() {
     // ใส่ครูเริ่มต้น
     teacherSheet.appendRow([
       'T001',
-      'ครูชมัยพร ถิ่นสำราญ',
+      'ครูชมัยพร ถินสำราญ',
       'กลุ่มสาระการเรียนรู้วิทยาศาสตร์และเทคโนโลยี',
       'chamaiporn',
       '1234',
@@ -184,6 +350,17 @@ function doGet(e) {
       return responseJSON({ status: 'success', message: 'เชื่อมต่อ Google Apps Script สำเร็จ!' });
     }
 
+    const studentRoster = readStudentRosterFromSheet1(ss);
+    if (action === 'getStudentRosterSheet1') {
+      return responseJSON({
+        status: 'success',
+        data: {
+          studentRoster: studentRoster,
+          count: studentRoster.length
+        }
+      });
+    }
+
     const submissions = getSheetData(ss.getSheetByName(SHEET_NAMES.SUBMISSIONS));
     const teachers = getSheetData(ss.getSheetByName(SHEET_NAMES.TEACHERS));
     const assignments = getSheetData(ss.getSheetByName(SHEET_NAMES.ASSIGNMENTS));
@@ -192,6 +369,7 @@ function doGet(e) {
     return responseJSON({
       status: 'success',
       data: {
+        studentRoster: studentRoster,
         submissions: submissions,
         teachers: teachers,
         assignments: assignments,
@@ -294,6 +472,118 @@ function doPost(e) {
         new Date().toLocaleString('th-TH')
       ]);
       return responseJSON({ status: 'success', message: 'ลงทะเบียนครูผู้สอนสำเร็จ' });
+    }
+
+    // 3.1 อัปโหลดรายชื่อนักเรียนเป็นห้องขึ้นเก็บไว้ที่ Sheet1 (ใช้เป็นฐานข้อมูลกลางในทุกระบบ)
+    if (action === 'uploadStudentRosterToSheet1' || action === 'batchImportStudents') {
+      const sheet1 = getOrCreateSheet1(ss);
+      const incoming = Array.isArray(body.students) ? body.students : [];
+      const mode = body.mode || 'merge'; // 'merge' | 'replaceRoom' | 'replaceAll'
+      const targetGrade = normalizeGradeValue(body.targetGrade || (incoming[0] && incoming[0].gradeLevel) || '');
+      const targetRoom = normalizeRoomValue(body.targetRoom || (incoming[0] && incoming[0].room) || '');
+      const importedBy = body.teacherName || body.importedBy || 'ครูผู้สอน/ผู้ดูแลระบบ';
+      const nowStr = new Date().toLocaleString('th-TH');
+
+      var existing = mode === 'replaceAll' ? [] : readStudentRosterFromSheet1(ss);
+      if (mode === 'replaceRoom' && targetGrade && targetRoom) {
+        existing = existing.filter(function(r) {
+          return !(normalizeGradeValue(r['ระดับชั้น']) === targetGrade && normalizeRoomValue(r['ห้อง']) === targetRoom);
+        });
+      }
+
+      var map = {};
+      var keyOf = function(grade, room, name) {
+        return (normalizeGradeValue(grade) + '__' + normalizeRoomValue(room) + '__' + String(name || '').trim().toLowerCase());
+      };
+
+      existing.forEach(function(r) {
+        var k = keyOf(r['ระดับชั้น'], r['ห้อง'], r['ชื่อ-นามสกุล']);
+        map[k] = {
+          id: r['ID'],
+          gradeLevel: normalizeGradeValue(r['ระดับชั้น']) || 'ม.1',
+          room: normalizeRoomValue(r['ห้อง']) || '1',
+          studentNumber: String(r['เลขที่'] || '').trim(),
+          studentName: String(r['ชื่อ-นามสกุล'] || '').trim(),
+          academicYear: String(r['ปีการศึกษา'] || '2569').trim(),
+          semester: String(r['ภาคเรียน'] || '2').trim(),
+          importedAt: String(r['วันที่อัปเดต'] || nowStr).trim(),
+          importedBy: String(r['ผู้นำเข้า'] || importedBy).trim()
+        };
+      });
+
+      incoming.forEach(function(s, idx) {
+        var name = String(s.studentName || s['ชื่อ-นามสกุล'] || '').trim();
+        if (!name) return;
+        var grade = normalizeGradeValue(s.gradeLevel || s['ระดับชั้น'] || targetGrade) || 'ม.1';
+        var room = normalizeRoomValue(s.room || s['ห้อง'] || targetRoom) || '1';
+        var k = keyOf(grade, room, name);
+        map[k] = {
+          id: String(s.id || ('ROSTER-' + Utilities.formatDate(new Date(), "Asia/Bangkok", "yyyyMMddHHmmss") + '-' + (idx + 1))).trim(),
+          gradeLevel: grade,
+          room: room,
+          studentNumber: String(s.studentNumber || s['เลขที่'] || (idx + 1)).trim(),
+          studentName: name,
+          academicYear: String(s.academicYear || s['ปีการศึกษา'] || body.academicYear || '2569').trim(),
+          semester: String(s.semester || s['ภาคเรียน'] || body.semester || '2').trim(),
+          importedAt: String(s.importedAt || nowStr).trim(),
+          importedBy: String(s.importedBy || importedBy).trim()
+        };
+      });
+
+      var finalRoster = Object.keys(map).map(function(k) { return map[k]; });
+      writeStudentRosterToSheet1(sheet1, finalRoster);
+
+      return responseJSON({
+        status: 'success',
+        count: finalRoster.length,
+        message: 'บันทึกรายชื่อนักเรียนลง Sheet1 สำเร็จ (รวมทั้งหมด ' + finalRoster.length + ' คน)'
+      });
+    }
+
+    // 3.2 แก้ไขรายชื่อนักเรียนใน Sheet1
+    if (action === 'updateStudentInSheet1') {
+      const sheet1 = getOrCreateSheet1(ss);
+      const rows = sheet1.getDataRange().getValues();
+      const headerMap = getHeaderMap(sheet1);
+      const id = String(body.id || '').trim();
+      let found = false;
+      for (let i = 1; i < rows.length; i++) {
+        if (String(rows[i][0] || '').trim() === id) {
+          const rowIdx = i + 1;
+          if (body.studentNumber !== undefined && headerMap['เลขที่']) sheet1.getRange(rowIdx, headerMap['เลขที่']).setValue(body.studentNumber);
+          if (body.studentName !== undefined && headerMap['ชื่อ-นามสกุล']) sheet1.getRange(rowIdx, headerMap['ชื่อ-นามสกุล']).setValue(body.studentName);
+          if (body.gradeLevel !== undefined && headerMap['ระดับชั้น']) sheet1.getRange(rowIdx, headerMap['ระดับชั้น']).setValue(normalizeGradeValue(body.gradeLevel));
+          if (body.room !== undefined && headerMap['ห้อง']) sheet1.getRange(rowIdx, headerMap['ห้อง']).setValue(normalizeRoomValue(body.room));
+          found = true;
+          break;
+        }
+      }
+      return responseJSON({ status: found ? 'success' : 'not_found', message: found ? 'แก้ไขข้อมูลนักเรียนใน Sheet1 สำเร็จ' : 'ไม่พบข้อมูลนักเรียนใน Sheet1' });
+    }
+
+    // 3.3 ลบรายชื่อนักเรียนหรือลบทั้งห้องออกจาก Sheet1
+    if (action === 'deleteStudentRosterFromSheet1') {
+      const sheet1 = getOrCreateSheet1(ss);
+      const existing = readStudentRosterFromSheet1(ss);
+      const id = body.id ? String(body.id).trim() : '';
+      const ids = Array.isArray(body.ids) ? body.ids.map(function(x) { return String(x).trim(); }) : [];
+      const targetGrade = body.gradeLevel ? normalizeGradeValue(body.gradeLevel) : '';
+      const targetRoom = body.room ? normalizeRoomValue(body.room) : '';
+
+      const remaining = existing.filter(function(r) {
+        var rowId = String(r['ID'] || '').trim();
+        if (id && rowId === id) return false;
+        if (ids.length > 0 && ids.indexOf(rowId) !== -1) return false;
+        if (targetGrade && targetRoom) {
+          if (normalizeGradeValue(r['ระดับชั้น']) === targetGrade && normalizeRoomValue(r['ห้อง']) === targetRoom) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      writeStudentRosterToSheet1(sheet1, remaining);
+      return responseJSON({ status: 'success', count: remaining.length, message: 'ลบข้อมูลรายชื่อนักเรียนออกจาก Sheet1 สำเร็จ' });
     }
 
     // 4. บันทึกงานใหม่โดยครู
